@@ -36,7 +36,7 @@ PUPNP 		= $(COMMON)/libpupnp/targets/$(HOST)/$(PLATFORM)
 CODECS		= $(COMMON)/libcodecs/targets
 OPENSSL		= $(COMMON)/libopenssl/targets/$(HOST)/$(PLATFORM)
 
-DEFINES 	+= -DNDEBUG -D_GNU_SOURCE -DUPNP_STATIC_LIB
+DEFINES 	+= -DNDEBUG -D_GNU_SOURCE -DUPNP_STATIC_LIB -DRECEIVER_CLASSIC_ENABLED -DRECEIVER_AIRPLAY2_ENABLED
 CFLAGS  	+= -Wall -fPIC -ggdb -O2 $(DEFINES) -fdata-sections -ffunction-sections
 LDFLAGS 	+= -lpthread -ldl -lm -L.
 
@@ -45,6 +45,7 @@ vpath %.c $(TOOLS):$(SRC):$(COMMON)
 INCLUDE = -I$(OPENSSL)/include \
 	  -I$(COMMON) \
 		  -I$(CODECS)/include/flac -I$(CODECS)/include/shine \
+		  -I$(CODECS)/include/addons \
 		  -I$(TOOLS) \
 		  -I$(SRC)/inc \
 		  -I$(RAOP)/include \
@@ -54,6 +55,7 @@ INCLUDE = -I$(OPENSSL)/include \
 DEPS	= $(SRC)/airupnp.h $(LIBRARY) $(LIBRARY_STATIC)
 
 SOURCES = avt_util.c airupnp.c mr_util.c config_upnp.c  \
+	  receiver.c receiver_classic.c receiver_airplay2.c stream_source.c \
 	  cross_util.c cross_log.c cross_net.c cross_thread.c platform.c
 
 SOURCES_LIBS = cross_ssl.c

@@ -3,6 +3,7 @@
 *.lo
 *.o
 *.obj
+*.bak
 RC*
 
 # Precompiled Headers
@@ -116,3 +117,4 @@ air*/bin
 *.bat
 bin/
 !AirConnect*.zip
+.opencode/

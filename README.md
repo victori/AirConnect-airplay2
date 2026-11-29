@@ -92,12 +92,29 @@ The default configuration file is `config.xml`, stored in the same directory as 
 - `flush <0|1>`    : (default 1) set AirPlay *FLUSH* commands response (see also --noflush in [Misc tips](#misc-tips) section)
 - `media_volume	<0..1>` : (default 0.5) Applies a scaling factor to device's hardware volume (chromecast only)
 - `codec <mp3[:<bitrate(192)>]|aac[:<bitrate(128)>]|flac[:0..9(5)][/1152...16384(4096)]|wav|pcm>`	: format used to send HTTP audio. FLAC is recommended but uses more CPU (pcm only available for UPnP). For example, `mp3:320` for 320Kb/s MP3 encoding. Flac's second parameter is blocksize that can be reduced to 1152 for lower latency.
+- `receiver <classic|airplay2>` : (default classic) AirPlay receiver implementation used for the player. In common section, default for new discovered players; in a dedicated section, the player itself. `airplay2` requires `airplay2_executable` (see below) and is experimental - see [AirPlay 2 receiver](#airplay-2-receiver-experimental)
+- `airplay2_id <12 hex digits>` : (dedicated section only) stable AirPlay 2 receiver identity for the player. Written automatically the first time a player is configured with `receiver airplay2`; must be unique among players. Do not reuse the value of another player
 
 These are the global parameters
 
 - `max_players`            : set the maximum of players (default 32)
 - `log_limit <-1 | n>`     : (default -1) when using log file, limits its size to 'n' MB (-1 = no limit)
 - `ports <port>[:<count>]` : set port range to use (see -a)
+- `airplay2_executable <path>` : absolute or relative path to the Shairport Sync binary built with AirPlay 2 and the `pipe` output extension used by AirConnect. Resolved to an absolute path at startup. Required only by players configured with `receiver airplay2`
+
+## AirPlay 2 receiver (experimental)
+
+By default AirConnect implements classic AirPlay (RAOP) itself. A player can instead be served by a pinned Shairport Sync process that speaks AirPlay 2, started and owned by the bridge per player. This is opt-in and experimental: single-speaker playback only; synchronized multiroom groups are not advertised over AirPlay 2 until end-to-end timing is proven (see `tests/airplay2/timing.md`).
+
+Requirements:
+
+* Linux (x86_64 or a Raspberry Pi class board). macOS and Windows cannot run the receiver process contract; players keep classic mode there.
+* A Shairport Sync build (pinned version, see `tests/airplay2/README.md`) with AirPlay 2 enabled, `--with-pipe` output and the AirConnect framed-output extension, plus `nqptp`. Set `airplay2_executable` to that binary.
+* A writable private runtime directory: `$XDG_RUNTIME_DIR/airconnect/<app>` is used when set, otherwise `/tmp/airconnect/<app>`. Per-player FIFOs, the IPC socket and the generated Shairport config live under `<runtime-root>/<receiver-id>/` with mode 0700/0600.
+
+Startup diagnostics: a player configured with `receiver airplay2` but no resolvable `airplay2_executable`, an invalid or duplicated `airplay2_id`, or a receiver that cannot start (missing `nqptp`, port collision) is refused with an error naming the device; the other players keep working in classic mode.
+
+Known phase 1 limitations of `airplay2` mode: in-band ICY metadata injection (used by some UPnP players with `metadata 1`) is not implemented in the new stream endpoint - metadata is still delivered through the player's own control channel; receiver rename takes effect at the next session, not mid-stream.
 
 ## Start automatically in Linux
 

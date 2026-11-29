@@ -15,7 +15,7 @@
 
 #include "platform.h"
 #include "pthread.h"
-#include "raop_server.h"
+#include "receiver.h"
 #include "cast_util.h"
 
 #define VERSION "v1.12.5"" ("__DATE__" @ "__TIME__")"
@@ -51,14 +51,16 @@ typedef struct sMRConfig
 	char		Latency[STR_LEN];
 	bool		Drift;
 	char		ArtWork[4*STR_LEN];
+	char		Receiver[16];
+	char		AirPlay2Id[16];
 } tMRConfig;
 
 struct sMR {
 	uint32_t Magic;
 	bool  Running;
 	tMRConfig Config;
-	struct raopsr_s *Raop;
-	raopsr_event_t	RaopState;
+	receiver_t			*Rx;
+	receiver_event_kind_t	RxState;
 	char UDN	   	[RESOURCE_LENGTH];
 	char Name		[STR_LEN];
 	enum eMRstate 	State;
@@ -85,3 +87,5 @@ extern struct sMR			*glMRDevices;
 extern int					glMaxDevices;
 extern unsigned short		glPortBase, glPortRange;
 extern char					glBinding[16];
+extern char					glAirplay2Executable[4*STR_LEN];
+extern char					glRuntimeRoot[4*STR_LEN];

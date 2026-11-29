@@ -17,7 +17,7 @@
 #include "upnp.h"
 
 #include "platform.h"
-#include "raop_server.h"
+#include "receiver.h"
 #include "cross_util.h"
 #include "metadata.h"
 
@@ -64,6 +64,8 @@ typedef struct sMRConfig
 	uint8_t		mac[6];
 	char		ArtWork[4*STR_LEN];
 	char		StreamType[STR_LEN];
+	char		Receiver[16];
+	char		AirPlay2Id[16];
 } tMRConfig;
 
 struct sMR {
@@ -75,9 +77,9 @@ struct sMR {
 	char friendlyName	[STR_LEN];
 	enum eMRstate 	State;
 	bool			ExpectStop;
-	struct raopsr_s *Raop;
-	metadata_t		MetaData;
-	raopsr_event_t	RaopState;
+	receiver_t			*Rx;
+	metadata_t			MetaData;
+	receiver_event_kind_t	RxState;
 	uint32_t		Elapsed;
 	uint32_t		LastSeen;
 	bool			Leaving;
@@ -103,6 +105,8 @@ extern tMRConfig			glMRConfig;
 extern struct sMR			*glMRDevices;
 extern int					glMaxDevices;
 extern char					glBinding[128];
+extern char					glAirplay2Executable[4*STR_LEN];
+extern char					glRuntimeRoot[4*STR_LEN];
 extern unsigned short		glPortBase, glPortRange;
 
 int MasterHandler(Upnp_EventType EventType, const void *Event, void *Cookie);

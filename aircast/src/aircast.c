@@ -22,6 +22,7 @@
 #include "cross_ssl.h"
 
 #include "aircast.h"
+#include "receiver_airplay2.h"
 #include "metadata.h"
 #include "cast_util.h"
 #include "cast_parse.h"
@@ -42,6 +43,8 @@ uint16_t	glPortBase, glPortRange, glPicoPort;
 int32_t		glLogLimit = -1;
 int			glMaxDevices = 32;
 char		glBinding[16] = "?";
+char		glAirplay2Executable[4*STR_LEN] = "";
+char		glRuntimeRoot[4*STR_LEN] = "";
 
 log_level	main_loglevel = lINFO;
 log_level	raop_loglevel = lINFO;
@@ -165,10 +168,40 @@ static bool	 Start(bool cold);
 static bool	 Stop(bool exit);
 
 /*----------------------------------------------------------------------------*/
-static void raop_cb(void *owner, raopsr_event_t event, ...) {
+static bool parseReceiverKind(const char *value, receiver_kind_t *kind) {
+	switch (value == NULL ? '\0' : *value) {
+		case '\0':
+		case 'c': case 'C':	// classic
+			if (!*value || !strcasecmp(value, "classic")) {
+				*kind = RECEIVER_CLASSIC;
+				return true;
+			}
+			return false;
+		case 'a': case 'A':	// airplay2
+			if (!strcasecmp(value, "airplay2")) {
+				*kind = RECEIVER_AIRPLAY2;
+				return true;
+			}
+			return false;
+		default:
+			return false;
+	}
+}
+
+/*----------------------------------------------------------------------------*/
+static void makeDirs(char *path) {
+	for (char *p = path + 1; *p; p++) {
+		if (*p != '/') continue;
+		*p = '\0';
+		mkdir(path, 0700);
+		*p = '/';
+	}
+	mkdir(path, 0700);
+}
+
+/*----------------------------------------------------------------------------*/
+static void receiver_cb(void *owner, const receiver_event_t *ev) {
 	struct sMR *Device = (struct sMR*) owner;
-	va_list args;
-	va_start(args, event);
 
 	pthread_mutex_lock(&Device->Mutex);
 
@@ -179,88 +212,87 @@ static void raop_cb(void *owner, raopsr_event_t event, ...) {
 		return;
 	}
 
-	switch (event) {
-		case RAOP_STREAM:
+	switch (ev->kind) {
+		case RX_STREAM_START:
 			// a PLAY will come later, so we'll do the load at that time
 			LOG_INFO("[%p]: Stream", Device);
-			Device->RaopState = event;
+			Device->RxState = ev->kind;
 			break;
-		case RAOP_STOP:
+		case RX_STOP:
 			LOG_INFO("[%p]: Stop", Device);
-			if (Device->RaopState == RAOP_PLAY) {
+			if (Device->RxState == RX_PLAY) {
 				CastStop(Device->CastCtx);
 				Device->ExpectStop = true;
 			}
-			Device->RaopState = event;
+			Device->RxState = ev->kind;
 			break;
-		case RAOP_FLUSH:
+		case RX_FLUSH:
 			if (Device->Config.Flush) {
 				LOG_INFO("[%p]: Flush", Device);
 				CastStop(Device->CastCtx);
 				Device->ExpectStop = true;
-				Device->RaopState = event;
+				Device->RxState = ev->kind;
 			}
 			break;
-		case RAOP_PLAY: {
+		case RX_PLAY: {
 			metadata_t MetaData = { .title = "Streaming from AirConnect", .duration = 0, .track = 0 };
 			if (*Device->Config.ArtWork) MetaData.artwork = Device->Config.ArtWork;
 
 			LOG_INFO("[%p]: Play", Device);
-			if (Device->RaopState != RAOP_PLAY) {
-				uint16_t port = va_arg(args, uint32_t);
-				char *uri, *ContentType;
-				static int count;
+			if (Device->RxState != RX_PLAY) {
+				char *ContentType;
 
 				if (strcasestr(Device->Config.Codec, "mp3")) ContentType = "audio/mpeg";
 				else if (strcasestr(Device->Config.Codec, "aac")) ContentType = "audio/aac";
 				else if (strcasestr(Device->Config.Codec, "wav")) ContentType = "audio/wav";
 				else ContentType = "audio/flac";
 
-				// get codec extension only and format uri
-				char codec[32] = "flac";
-				(void) !sscanf(Device->Config.Codec, "%31[^:]", codec);
-				(void) !asprintf(&uri, "http://%s:%u/stream-%u.%s", inet_ntoa(glHost), port, count++, codec);
-
-				CastLoad(Device->CastCtx, uri, ContentType, Device->Name, &MetaData, 0);
-				LOG_INFO("[%p]: Cast setURI %s", Device, uri);
-				free(uri);
+				// the receiver owns the stream URL, including its generation
+				CastLoad(Device->CastCtx, ev->url, ContentType, Device->Name, &MetaData, 0);
+				LOG_INFO("[%p]: Cast setURI %s", Device, ev->url);
 			}
 
 			CastPlay(Device->CastCtx, NULL);
 
 			CastSetDeviceVolume(Device->CastCtx, Device->Volume, true);
-			Device->RaopState = event;
+			Device->RxState = ev->kind;
 			break;
 		}
-		case RAOP_VOLUME: {
+		case RX_VOLUME: {
 			uint32_t now = gettime_ms();
 
 			if (now - Device->VolumeStampRx > 1000) {
-				Device->Volume = va_arg(args, double);
+				Device->Volume = ev->volume;
 				Device->VolumeStampTx = now;
 				CastSetDeviceVolume(Device->CastCtx, Device->Volume, false);
 				LOG_INFO("[%p]: Volume[0..1] %0.4lf", Device, Device->Volume);
 			}
 			break;
 		}
-		case RAOP_ARTWORK:
-			// the body and len are sent as well but we don't use them
-		case RAOP_METADATA: {
-			if (Device->RaopState == RAOP_PLAY) {
-				raopsr_metadata_t* raopMetaData = va_arg(args, raopsr_metadata_t*);
-				struct metadata_s MetaData = { .title = raopMetaData->title,
-											   .album = raopMetaData->album,
-											   .artist = raopMetaData->artist,
-											   .artwork = raopMetaData->artwork };
+		case RX_METADATA: {
+			if (Device->RxState == RX_PLAY) {
+				struct metadata_s MetaData = { .title = ev->title,
+											   .album = ev->album,
+											   .artist = ev->artist,
+											   .artwork = ev->artwork };
 				CastPlay(Device->CastCtx, &MetaData);
 			}
 			break;
 		}
+		case RX_ERROR:
+			LOG_ERROR("[%p]: receiver error (%d)", Device, ev->error_code);
+			if (Device->RxState == RX_PLAY) {
+				CastStop(Device->CastCtx);
+				Device->ExpectStop = true;
+			}
+			Device->RxState = RX_STOP;
+			break;
+		case RX_PAUSE:
+		case RX_AUDIO:
 		default:
 			break;
 	}
 
-	va_end(args);
 	pthread_mutex_unlock(&Device->Mutex);
 }
 
@@ -301,20 +333,20 @@ static void *MRThread(void *args) {
 				if (state && !strcasecmp(state, "PLAYING") && p->State != PLAYING) {
 					LOG_INFO("[%p]: Cast playing", p);
 					p->State = PLAYING;
-					if (p->RaopState != RAOP_PLAY) raopsr_notify(p->Raop, RAOP_PLAY, NULL);
+					if (p->RxState != RX_PLAY) receiver_notify(p->Rx, RX_PLAY);
 				}
 
 				if (state && !strcasecmp(state, "PAUSED") && p->State == PLAYING) {
 					LOG_INFO("[%p]: Cast pause", p);
 					p->State = PAUSED;
-					if (p->RaopState == RAOP_PLAY) raopsr_notify(p->Raop, RAOP_PAUSE, NULL);
+					if (p->RxState == RX_PLAY) receiver_notify(p->Rx, RX_PAUSE);
 				}
 
 				if (state && !strcasecmp(state, "IDLE") && p->State != STOPPED) {
 					const char *cause = GetMediaItem_S(data, 0, "idleReason");
 					if (cause && !p->ExpectStop) {
 						LOG_INFO("[%p]: Cast stopped by other remote", p);
-						if (p->RaopState == RAOP_PLAY) raopsr_notify(p->Raop, RAOP_STOP, NULL);
+						if (p->RxState == RX_PLAY) receiver_notify(p->Rx, RX_STOP);
 						p->ExpectStop = false;
 					}
 					p->State = STOPPED;
@@ -335,7 +367,7 @@ static void *MRThread(void *args) {
 			if (Volume != -1 && fabs(Volume - p->Volume) >= 0.01 && now - p->VolumeStampTx > 1000) {
 				p->VolumeStampRx = now;
 				LOG_INFO("[%p]: Volume local change %0.4lf", p, Volume);
-				raopsr_notify(p->Raop, RAOP_VOLUME, &Volume);
+				receiver_set_volume(p->Rx, Volume);
 				Volume = -1;
 			}
 
@@ -345,7 +377,7 @@ static void *MRThread(void *args) {
 			// Cast devices has closed the connection
 			if (type && !strcasecmp(type, "CLOSE")) {
 				LOG_INFO("[%p]: Cast peer closed connection", p);
-				if (p->State != STOPPED) raopsr_notify(p->Raop, RAOP_STOP, NULL);
+				if (p->State != STOPPED) receiver_notify(p->Rx, RX_STOP);
 				p->State = STOPPED;
 			}
 
@@ -397,7 +429,8 @@ static void UpdateDevices() {
 			struct in_addr addr = CastGetAddr(glMRDevices[i].CastCtx);
 			if (!ping_host(addr, 100)) {
 				LOG_INFO("[%p]: removing renderer (%s)", Device, Device->Config.Name);
-				raopsr_delete(Device->Raop);
+				receiver_destroy(Device->Rx);
+				Device->Rx = NULL;
 				RemoveCastDevice(Device);
 			} else {
 				LOG_DEBUG("[%p]: (%s) mute to mDNS search, but answers ping, so keep it", Device, Device->Config.Name);
@@ -497,7 +530,7 @@ static bool mDNSsearchCallback(mdnssd_service_t *slist, void *cookie, bool *stop
 					(void)!asprintf(&autoName, glNameFormat, Device->Name);
 					if (!strcmp(autoName, Device->Config.Name)) {
 						LOG_INFO("[%p]: Device name change %s %s", Device, Name, Device->Name);
-						raopsr_update(Device->Raop, Name, "aircast");
+						receiver_update_name(Device->Rx, Name);
 						strcpy(Device->Name, Name);
 						sprintf(Device->Config.Name, glNameFormat, Name);
 						Updated = true;
@@ -545,13 +578,64 @@ static bool mDNSsearchCallback(mdnssd_service_t *slist, void *cookie, bool *stop
 		if (!Name) Name = strdup(s->hostname);
 		
 		if (AddCastDevice(Device, Name, UDN, Group, Caps, s->addr, s->port) && !glDiscovery) {
-			Device->Raop = raopsr_create(glHost, glmDNSServer, Device->Config.Name,
-										"aircast", Device->Config.mac, Device->Config.Codec,
-										Device->Config.Metadata, Device->Config.Drift,
-										Device->Config.Flush, Device->Config.Latency,
-										Device, raop_cb, NULL, glPortBase, glPortRange, -1);
-			if (!Device->Raop) {
-				LOG_ERROR("[%p]: cannot create RAOP instance (%s)", Device, Device->Config.Name);
+			receiver_config_t rconf = { 0 };
+			bool ok = parseReceiverKind(Device->Config.Receiver, &rconf.kind);
+
+			if (ok && rconf.kind == RECEIVER_AIRPLAY2 && !*glAirplay2Executable) {
+				LOG_ERROR("[%p]: device (%s) requires <airplay2_executable> to be set", Device, Device->Config.Name);
+				ok = false;
+			}
+
+			if (ok) {
+				rconf.host = glHost;
+				rconf.mdns = glmDNSServer;
+				rconf.name = Device->Config.Name;
+				rconf.model = "aircast";
+				rconf.codec = Device->Config.Codec;
+				rconf.latency = Device->Config.Latency;
+				rconf.runtime_root = glRuntimeRoot;
+				memcpy(rconf.mac, Device->Config.mac, sizeof(rconf.mac));
+				rconf.port_base = glPortBase;
+				rconf.port_range = glPortRange;
+				rconf.http_length = -1;
+				rconf.metadata = Device->Config.Metadata;
+				rconf.drift = Device->Config.Drift;
+				rconf.flush = Device->Config.Flush;
+			}
+
+			if (ok && rconf.kind == RECEIVER_AIRPLAY2) {
+				rconf.airplay2_executable = glAirplay2Executable;
+
+				// stable receiver identity: parse the saved value or derive once
+				if (*Device->Config.AirPlay2Id) {
+					ok = receiver_airplay2_parse_id(Device->Config.AirPlay2Id, rconf.airplay2_id);
+					if (!ok) LOG_ERROR("[%p]: invalid <airplay2_id> (%s) for device (%s)", Device, Device->Config.AirPlay2Id, Device->Config.Name);
+				} else {
+					receiver_airplay2_derive_id("aircast", Device->UDN, rconf.mac, rconf.airplay2_id);
+					receiver_airplay2_format_id(rconf.airplay2_id, Device->Config.AirPlay2Id);
+					Updated = true;
+				}
+
+				for (int j = 0; ok && j < glMaxDevices; j++) {
+					struct sMR *p = glMRDevices + j;
+					if (p != Device && p->Running && p->Rx != NULL &&
+						!memcmp(p->Config.AirPlay2Id, Device->Config.AirPlay2Id, sizeof(p->Config.AirPlay2Id))) {
+						LOG_ERROR("[%p]: duplicate <airplay2_id> (%s) with device (%s)", Device, Device->Config.AirPlay2Id, p->Config.Name);
+						ok = false;
+					}
+				}
+			}
+
+			if (ok) Device->Rx = receiver_create(&rconf, receiver_cb, NULL, Device);
+			if (Device->Rx == NULL) ok = false;
+			if (ok) ok = receiver_start(Device->Rx);
+
+			if (!ok) {
+				if (Device->Rx != NULL) {
+					receiver_destroy(Device->Rx);
+					Device->Rx = NULL;
+				}
+				LOG_ERROR("[%p]: cannot create receiver (%s)", Device, Device->Config.Name);
 				RemoveCastDevice(Device);
 			} else {
 				Updated = true;
@@ -644,8 +728,8 @@ static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool group,
 	Device->ExpectStop 	= false;
 	Device->Volume 		= Device->Elapsed = Device->TrackPoll = 0;
 	Device->CastCtx 	= NULL;
-	Device->Raop 		= NULL;
-	Device->RaopState	= RAOP_STOP;
+	Device->Rx 			= NULL;
+	Device->RxState		= RX_STOP;
 	Device->Group 		= group;
 	Device->Remove		= false;
 	Device->VolumeStampRx = Device->VolumeStampTx = gettime_ms() - 2000;
@@ -690,7 +774,8 @@ static void FlushCastDevices(void) {
 	for (int i = 0; i < glMaxDevices; i++) {
 		struct sMR *p = &glMRDevices[i];
 		if (p->Running) {
-			raopsr_delete(p->Raop);
+			receiver_destroy(p->Rx);
+			p->Rx = NULL;
 			RemoveCastDevice(p);
 		 }
 	}
@@ -720,6 +805,25 @@ static bool Start(bool cold) {
 	if (glHost.s_addr == INADDR_NONE) return false;
 
 	if (cold) {
+		// resolve the AirPlay 2 receiver executable once to an absolute path
+		if (*glAirplay2Executable) {
+			char abs[4*STR_LEN];
+			if (realpath(glAirplay2Executable, abs) == NULL) {
+				LOG_ERROR("Cannot resolve airplay2_executable (%s)", glAirplay2Executable);
+				*glAirplay2Executable = '\0';
+			} else {
+				snprintf(glAirplay2Executable, sizeof(glAirplay2Executable), "%s", abs);
+			}
+		}
+
+		// private per-user runtime root for receiver FIFOs and IPC sockets
+		{
+			const char *xdg = getenv("XDG_RUNTIME_DIR");
+			snprintf(glRuntimeRoot, sizeof(glRuntimeRoot), "%s/airconnect/aircast",
+					 (xdg != NULL && *xdg) ? xdg : "/tmp");
+			makeDirs(glRuntimeRoot);
+		}
+
 		// manually load openSSL symbols to accept multiple versions
 		if (!cross_ssl_load()) {
 			LOG_ERROR("Cannot load SSL libraries", NULL);

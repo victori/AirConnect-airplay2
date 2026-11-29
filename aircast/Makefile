@@ -38,7 +38,7 @@ OPENSSL		= $(COMMON)/libopenssl/targets/$(HOST)/$(PLATFORM)
 NANOPB		= nanopb
 JANSSON		= libjansson/targets/$(HOST)/$(PLATFORM)
 
-DEFINES 	+= -D_FILE_OFFSET_BITS=64 -DPB_FIELD_16BIT -DNDEBUG -D_GNU_SOURCE -DUPNP_STATIC_LIB
+DEFINES 	+= -D_FILE_OFFSET_BITS=64 -DPB_FIELD_16BIT -DNDEBUG -D_GNU_SOURCE -DUPNP_STATIC_LIB -DRECEIVER_CLASSIC_ENABLED -DRECEIVER_AIRPLAY2_ENABLED
 CFLAGS  	+= -Wall -fPIC -ggdb -O2 $(DEFINES) -fdata-sections -ffunction-sections -std=gnu11
 LDFLAGS 	+= -lpthread -ldl -lm -L. 
 
@@ -51,6 +51,7 @@ INCLUDE = -I$(OPENSSL)/include \
 		  -I$(RAOP)/include \
 		  -I$(PUPNP)/include/upnp -I$(PUPNP)/include/ixml -I$(PUPNP)/include/addons \
 		  -I$(CODECS)/include/flac -I$(CODECS)/include/shine \
+		  -I$(CODECS)/include/addons \
 		  -I$(MDNS)/include/mdnssvc -I$(MDNS)/include/mdnssd \
 		  -I$(NANOPB) \
 		  -I$(JANSSON)/include
@@ -58,6 +59,7 @@ INCLUDE = -I$(OPENSSL)/include \
 DEPS	= $(SRC)/aircast.h $(LIBRARY) $(LIBRARY_STATIC)
 				  
 SOURCES = castcore.c castmessage.pb.c aircast.c cast_util.c cast_parse.c config_cast.c  \
+	  receiver.c receiver_classic.c receiver_airplay2.c stream_source.c \
 	  cross_util.c cross_log.c cross_net.c cross_thread.c platform.c \
 	  pb_common.c pb_decode.c pb_encode.c 
 		

@@ -153,8 +153,9 @@ void FlushMRDevices(void) {
 		pthread_mutex_lock(&p->Mutex);
 		if (p->Running) {
 			// critical to stop the device otherwise libupnp might wait forever
-			if (p->RaopState == RAOP_PLAY) AVTStop(p);
-			raopsr_delete(p->Raop);
+			if (p->RxState == RX_PLAY) AVTStop(p);
+			receiver_destroy(p->Rx);
+			p->Rx = NULL;
 			// device's mutex returns unlocked
 			DelMRDevice(p);
 		} else pthread_mutex_unlock(&p->Mutex);

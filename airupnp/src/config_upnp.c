@@ -58,6 +58,7 @@ void SaveConfig(char *name, void *ref, bool full) {
 	XMLUpdateNode(doc, root, false, "max_players", "%d", (int) glMaxDevices);
 	XMLUpdateNode(doc, root, false, "binding", glBinding);
 	XMLUpdateNode(doc, root, false, "ports", "%hu:%hu", glPortBase, glPortRange);
+	XMLUpdateNode(doc, root, false, "airplay2_executable", "%s", glAirplay2Executable);
 
 	XMLUpdateNode(doc, common, false, "enabled", "%d", (int) glMRConfig.Enabled);
 	XMLUpdateNode(doc, common, false, "max_volume", "%d", glMRConfig.MaxVolume);
@@ -70,6 +71,7 @@ void SaveConfig(char *name, void *ref, bool full) {
 	XMLUpdateNode(doc, common, false, "artwork", "%s", glMRConfig.ArtWork);
 	XMLUpdateNode(doc, common, false, "latency", glMRConfig.Latency);
 	XMLUpdateNode(doc, common, false, "drift", "%d", glMRConfig.Drift);
+	XMLUpdateNode(doc, common, false, "receiver", glMRConfig.Receiver);
 
 	// mutex is locked here so no risk of a player being destroyed in our back
 	for (int i = 0; i < glMaxDevices; i++) {
@@ -84,6 +86,8 @@ void SaveConfig(char *name, void *ref, bool full) {
 			ixmlDocument_importNode(doc, dev_node, true, &node);
 			ixmlNode_appendChild(root, node);
 			XMLUpdateNode(doc, node, true, "name", "%s", p->Config.Name);
+			if (p->Config.Receiver[0]) XMLUpdateNode(doc, node, true, "receiver", "%s", p->Config.Receiver);
+			if (p->Config.AirPlay2Id[0]) XMLUpdateNode(doc, node, true, "airplay2_id", "%s", p->Config.AirPlay2Id);
 		}
 		else {
 			// new device, add nodes
@@ -93,6 +97,8 @@ void SaveConfig(char *name, void *ref, bool full) {
 			XMLAddNode(doc, dev_node, "mac", "%02x:%02x:%02x:%02x:%02x:%02x", p->Config.mac[0],
 						p->Config.mac[1], p->Config.mac[2], p->Config.mac[3], p->Config.mac[4], p->Config.mac[5]);
 			XMLAddNode(doc, dev_node, "enabled", "%d", (int) p->Config.Enabled);
+			XMLAddNode(doc, dev_node, "receiver", "%s", p->Config.Receiver);
+			if (p->Config.AirPlay2Id[0]) XMLAddNode(doc, dev_node, "airplay2_id", "%s", p->Config.AirPlay2Id);
 		}
 	}
 
@@ -138,6 +144,8 @@ static void LoadConfigItem(tMRConfig *Conf, char *name, char *val) {
 	if (!strcmp(name, "artwork")) strcpy(Conf->ArtWork, val);
 	if (!strcmp(name, "latency")) strcpy(Conf->Latency, val);
 	if (!strcmp(name, "drift")) Conf->Drift = atoi(val);
+	if (!strcmp(name, "receiver")) snprintf(Conf->Receiver, sizeof(Conf->Receiver), "%s", val);
+	if (!strcmp(name, "airplay2_id")) snprintf(Conf->AirPlay2Id, sizeof(Conf->AirPlay2Id), "%s", val);
 	if (!strcmp(name, "name")) strcpy(Conf->Name, val);
 	if (!strcmp(name, "mac"))  {
 		unsigned mac[6];
@@ -159,6 +167,7 @@ static void LoadGlobalItem(char *name, char *val) {
 	if (!strcmp(name, "log_limit")) glLogLimit = atol(val);
 	if (!strcmp(name, "max_players")) glMaxDevices = atol(val);
 	if (!strcmp(name, "binding")) strcpy(glBinding, val);
+	if (!strcmp(name, "airplay2_executable")) snprintf(glAirplay2Executable, sizeof(glAirplay2Executable), "%s", val);
 	if (!strcmp(name, "ports")) sscanf(val, "%hu:%hu", &glPortBase, &glPortRange);
  }
 
