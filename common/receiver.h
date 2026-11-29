@@ -23,6 +23,8 @@
 #include <netinet/in.h>
 #endif
 
+#include "playout_clock.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -101,6 +103,21 @@ void receiver_stop(receiver_t *receiver);
 void receiver_update_name(receiver_t *receiver, const char *name);
 bool receiver_set_volume(receiver_t *receiver, double volume);
 bool receiver_notify(receiver_t *receiver, receiver_event_kind_t kind);
+
+/* Which source sample position has reached a stage of the pipeline.
+ * WRITTEN: accepted into the stream source queue; SENT: handed to the
+ * network (frame position is exact only for 1:1 codecs such as wav;
+ * other codecs report false for SENT). On success *out describes the
+ * frame's intended AirPlay presentation time in bridge CLOCK_MONOTONIC
+ * with measured uncertainty; *queued_bytes (optional) receives the
+ * encoded bytes still buffered. False = no timing mapping yet (HOLD);
+ * classic backends never have one. */
+typedef enum { RX_POSITION_WRITTEN, RX_POSITION_SENT }
+    receiver_position_stage_t;
+
+bool receiver_stream_position(receiver_t *receiver,
+                              receiver_position_stage_t stage,
+                              sample_time_t *out, uint64_t *queued_bytes);
 void receiver_destroy(receiver_t *receiver);
 
 #ifdef __cplusplus

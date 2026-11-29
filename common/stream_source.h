@@ -47,6 +47,18 @@ const char *stream_source_url(const stream_source_t *source);
 bool stream_source_write(stream_source_t *source, const int16_t *samples,
                          size_t frames, uint64_t generation);
 
+/* Queue accounting telemetry. written_frames counts PCM frames accepted by
+ * write(); queued_bytes is encoded bytes sitting in the bounded queue
+ * (enqueued minus handed to the socket; includes any codec stream header
+ * not yet sent). */
+typedef struct {
+    uint64_t written_frames;
+    uint64_t queued_bytes;
+} stream_source_stats_t;
+
+void stream_source_stats(const stream_source_t *source,
+                         stream_source_stats_t *out);
+
 void stream_source_close(stream_source_t *source);
 
 #ifdef __cplusplus

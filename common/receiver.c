@@ -14,6 +14,10 @@
 
 #include "receiver.h"
 #include "receiver_int.h"
+#include "cross_log.h"
+
+extern log_level util_loglevel;
+static log_level *loglevel = &util_loglevel;
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
 #include <pthread.h>
@@ -175,6 +179,12 @@ receiver_t *receiver_create(const receiver_config_t *config,
         return receiver_create_with_backend(config, callback, http_callback,
                                             owner, &receiver_airplay2_ops);
     }
+#else
+    if (config->kind == RECEIVER_AIRPLAY2) {
+        LOG_ERROR("[%p]: AirPlay 2 receiver requested but this build lacks "
+                  "it (ENABLE_AIRPLAY2=0)", owner);
+        return NULL;
+    }
 #endif
     (void) callback; (void) http_callback; (void) owner;
     return NULL;
@@ -295,6 +305,15 @@ bool receiver_notify(receiver_t *receiver, receiver_event_kind_t kind) {
     if (!ok) return false;
 
     return rx->ops->notify(rx, kind);
+}
+
+bool receiver_stream_position(receiver_t *receiver,
+                              receiver_position_stage_t stage,
+                              sample_time_t *out, uint64_t *queued_bytes) {
+    struct receiver *rx = receiver;
+
+    if (rx == NULL || out == NULL || rx->ops->position == NULL) return false;
+    return rx->ops->position(rx, stage, out, queued_bytes);
 }
 
 /*----------------------------------------------------------------------------*/

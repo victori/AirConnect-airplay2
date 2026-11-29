@@ -30,6 +30,10 @@ typedef struct receiver_backend_ops {
     void (*set_name)(receiver_t *receiver, const char *name);
     bool (*set_volume)(receiver_t *receiver, double volume);
     bool (*notify)(receiver_t *receiver, receiver_event_kind_t kind);
+    /* optional: stream position -> presentation-time mapping; NULL for
+     * backends without timing (classic) */
+    bool (*position)(receiver_t *receiver, receiver_position_stage_t stage,
+                     sample_time_t *out, uint64_t *queued_bytes);
     void (*destroy)(receiver_t *receiver);
 } receiver_backend_ops_t;
 

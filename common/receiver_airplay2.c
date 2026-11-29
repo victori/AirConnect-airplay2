@@ -118,69 +118,6 @@ static bool elapsed_ms(struct timespec *since, int limit_ms) {
            (now.tv_nsec - since->tv_nsec) / 1000000 >= limit_ms;
 }
 
-/* ------------------------------------------- public identity/volume ------- */
-bool receiver_airplay2_normalize_volume(double db, double *normalized) {
-    if (!isfinite(db)) return false;
-    if (db <= -30.0) *normalized = 0.0;
-    else if (db >= 0.0) *normalized = 1.0;
-    else *normalized = (db + 30.0) / 30.0;
-    return true;
-}
-
-void receiver_airplay2_derive_id(const char *app, const char *udn,
-                                 const uint8_t mac[6], uint8_t out[6]) {
-    /* FNV-1a over app:udn:mac; take six bytes; locally administered,
-     * unicast */
-    uint64_t h = 0xcbf29ce484222325ULL;
-    const char *parts[3] = { app != NULL ? app : "",
-                             udn != NULL ? udn : "", "" };
-    for (int p = 0; p < 3; p++) {
-        for (const char *s = parts[p]; s != NULL && *s != 0; s++) {
-            h ^= (uint8_t) *s;
-            h *= 0x100000001b3ULL;
-        }
-        h ^= ':';
-        h *= 0x100000001b3ULL;
-    }
-    if (mac != NULL) {
-        for (int i = 0; i < 6; i++) {
-            char hex[3];
-            snprintf(hex, sizeof(hex), "%02x", mac[i]);
-            h ^= (uint8_t) hex[0];
-            h *= 0x100000001b3ULL;
-            h ^= (uint8_t) hex[1];
-            h *= 0x100000001b3ULL;
-        }
-    }
-    for (int i = 0; i < 6; i++) out[i] = (uint8_t) (h >> (8 * i));
-    out[0] |= 0x02;
-    out[0] &= (uint8_t) ~0x01;
-}
-
-void receiver_airplay2_format_id(const uint8_t id[6], char out[13]) {
-    for (int i = 0; i < 6; i++) {
-        snprintf(out + 2 * i, 3, "%02x", id[i]);
-    }
-    out[12] = 0;
-}
-
-static int hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-bool receiver_airplay2_parse_id(const char *hex, uint8_t out[6]) {
-    if (hex == NULL || strlen(hex) != 12) return false;
-    for (int i = 0; i < 6; i++) {
-        int hi = hexval(hex[2 * i]), lo = hexval(hex[2 * i + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = (uint8_t) ((hi << 4) | lo);
-    }
-    return true;
-}
-
 /* ------------------------------------------------------- ACAP parser ------ */
 /* returns 1 record parsed, 0 need more bytes, -1 protocol error */
 static int acap_parse_one(const uint8_t *buf, size_t len, acap_record_t *out,
@@ -257,6 +194,11 @@ struct ap2 {
     stream_source_t *source;
     uint64_t sourceGen;   /* stream_source generation (adapter-allocated) */
     uint64_t childGen;    /* child generation currently accepted */
+    /* child frame indices restart at 0 on flush when the stream is kept
+     * (flush-disabled parity); offset maps them back into the stream's
+     * cumulative frame domain */
+    uint64_t frameBase;
+    playout_clock_t clock; /* source frame -> presentation mapping (gen sourceGen) */
     bool playEmitted;
     uint64_t childId;
     bool haveFormat;
@@ -317,6 +259,8 @@ static bool open_source(struct ap2 *ap, uint64_t childGeneration) {
     if (ap->source == NULL) return false;
     ap->childGen = childGeneration;
     ap->playEmitted = false;
+    ap->frameBase = 0;
+    playout_clock_init(&ap->clock, ap->sourceGen);
     return true;
 }
 
@@ -506,6 +450,19 @@ static void handle_record(struct ap2 *ap, const acap_record_t *rec) {
                 emit_simple(ap, RX_STOP);
                 return;
             }
+            if ((rec->flags & 1u) && rec->frameIndex >= 0) {
+                /* timed block: presentation is already in the bridge's
+                 * CLOCK_MONOTONIC domain (child converts from RAW);
+                 * untimed silence never reaches the mapping */
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                int64_t now_ns = (int64_t) now.tv_sec * 1000000000LL +
+                                 now.tv_nsec;
+                playout_clock_sample(&ap->clock, ap->sourceGen,
+                                     (uint64_t) rec->frameIndex +
+                                         ap->frameBase,
+                                     rec->presTimeNs, now_ns);
+            }
             if (!ap->playEmitted) {
                 ap->playEmitted = true;
                 ap->sm = SM_PLAYING;
@@ -534,7 +491,12 @@ static void handle_record(struct ap2 *ap, const acap_record_t *rec) {
             }
         }
         /* flush disabled (classic parity): keep the same URL so the player
-         * is never torn down; accept the child's new generation instead */
+         * is never torn down; accept the child's new generation instead.
+         * The child restarts its frame index at 0, so rebase it onto the
+         * stream's cumulative frame domain before any timed sample uses it */
+        stream_source_stats_t st;
+        stream_source_stats(ap->source, &st);
+        ap->frameBase = st.written_frames;
         ap->childGen = rec->generation;
         ap->sm = SM_PREPARING;
         pthread_mutex_unlock(&ap->smMutex);
@@ -1109,6 +1071,36 @@ static void ap2_destroy(receiver_t *receiver) {
 }
 
 /*----------------------------------------------------------------------------*/
+static bool ap2_position(receiver_t *receiver,
+                         receiver_position_stage_t stage,
+                         sample_time_t *out, uint64_t *queued_bytes) {
+    struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
+    bool ok = false;
+
+    pthread_mutex_lock(&ap->smMutex);
+    if (ap->source != NULL) {
+        stream_source_stats_t st;
+        stream_source_stats(ap->source, &st);
+        uint64_t frame = st.written_frames;
+        if (stage == RX_POSITION_SENT) {
+            /* frame position is only honest for 1:1 codecs (wav: 4 bytes
+             * per frame; any stream header has left the queue first);
+             * lossy codecs make byte->frame unknowable */
+            if (strcmp(receiver_codec(receiver), "wav") != 0) {
+                pthread_mutex_unlock(&ap->smMutex);
+                return false;
+            }
+            frame = st.written_frames > st.queued_bytes / 4
+                  ? st.written_frames - st.queued_bytes / 4 : 0;
+        }
+        ok = playout_clock_predict(&ap->clock, ap->sourceGen, frame, out);
+        if (queued_bytes != NULL) *queued_bytes = st.queued_bytes;
+    }
+    pthread_mutex_unlock(&ap->smMutex);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
 const receiver_backend_ops_t receiver_airplay2_ops = {
     .create = ap2_create,
     .start = ap2_start,
@@ -1116,5 +1108,6 @@ const receiver_backend_ops_t receiver_airplay2_ops = {
     .set_name = ap2_set_name,
     .set_volume = ap2_set_volume,
     .notify = ap2_notify,
+    .position = ap2_position,
     .destroy = ap2_destroy,
 };

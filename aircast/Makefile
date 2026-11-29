@@ -22,7 +22,10 @@ endif
 
 BASE              = ..
 CORE              = $(BASE)/bin/aircast-$(HOST)
-BUILDDIR          = $(dir $(CORE))$(HOST)/$(PLATFORM)
+ENABLE_AIRPLAY2  ?= 0
+# feature-off objects live in a separate directory: a disabled build must
+# never reuse objects compiled with -DRECEIVER_AIRPLAY2_ENABLED
+BUILDDIR          = $(dir $(CORE))$(HOST)/$(PLATFORM)$(if $(filter 1,$(ENABLE_AIRPLAY2)),,-noap2)
 EXECUTABLE        = $(CORE)-$(PLATFORM)
 EXECUTABLE_STATIC = $(EXECUTABLE)-static
 
@@ -38,7 +41,7 @@ OPENSSL		= $(COMMON)/libopenssl/targets/$(HOST)/$(PLATFORM)
 NANOPB		= nanopb
 JANSSON		= libjansson/targets/$(HOST)/$(PLATFORM)
 
-DEFINES 	+= -D_FILE_OFFSET_BITS=64 -DPB_FIELD_16BIT -DNDEBUG -D_GNU_SOURCE -DUPNP_STATIC_LIB -DRECEIVER_CLASSIC_ENABLED -DRECEIVER_AIRPLAY2_ENABLED
+DEFINES 	+= -D_FILE_OFFSET_BITS=64 -DPB_FIELD_16BIT -DNDEBUG -D_GNU_SOURCE -DUPNP_STATIC_LIB -DRECEIVER_CLASSIC_ENABLED$(if $(filter 1,$(ENABLE_AIRPLAY2)), -DRECEIVER_AIRPLAY2_ENABLED,)
 CFLAGS  	+= -Wall -fPIC -ggdb -O2 $(DEFINES) -fdata-sections -ffunction-sections -std=gnu11
 LDFLAGS 	+= -lpthread -ldl -lm -L. 
 
@@ -59,7 +62,8 @@ INCLUDE = -I$(OPENSSL)/include \
 DEPS	= $(SRC)/aircast.h $(LIBRARY) $(LIBRARY_STATIC)
 				  
 SOURCES = castcore.c castmessage.pb.c aircast.c cast_util.c cast_parse.c config_cast.c  \
-	  receiver.c receiver_classic.c receiver_airplay2.c stream_source.c \
+	  receiver.c receiver_classic.c receiver_airplay2_util.c \
+	  $(if $(filter 1,$(ENABLE_AIRPLAY2)),receiver_airplay2.c stream_source.c playout_clock.c) \
 	  cross_util.c cross_log.c cross_net.c cross_thread.c platform.c \
 	  pb_common.c pb_decode.c pb_encode.c 
 		
@@ -78,15 +82,17 @@ LIBRARY_STATIC 	= $(LIBRARY) $(OPENSSL)/libopenssl.a
 
 all: directory $(EXECUTABLE) $(EXECUTABLE_STATIC)
 
-$(EXECUTABLE): $(OBJECTS)
-	echo $(PLATFORM)
+# FORCE: switching ENABLE_AIRPLAY2 must relink the shared target even
+# though each mode keeps its own object directory; mtime stamps are not
+# reliable here (same-second builds compare equal under BSD make)
+$(EXECUTABLE): $(OBJECTS) FORCE
 	$(CC) $(OBJECTS) $(LIBRARY) $(CFLAGS) $(LDFLAGS) -o $@
 ifeq ($(HOST),macos)
 	rm -f $(CORE)
 	lipo -create -output $(CORE) $$(ls $(CORE)* | grep -v '\-static')
 endif
 
-$(EXECUTABLE_STATIC): $(OBJECTS_STATIC)
+$(EXECUTABLE_STATIC): $(OBJECTS_STATIC) FORCE
 	$(CC) $(OBJECTS_STATIC) $(LIBRARY_STATIC) $(CFLAGS) $(LDFLAGS) $(LINKSTATIC) -o $@
 ifeq ($(HOST),macos)
 	rm -f $(CORE)-static
@@ -94,6 +100,9 @@ ifeq ($(HOST),macos)
 endif
 
 $(OBJECTS) $(OBJECTS_STATIC): $(DEPS)
+
+FORCE:
+.PHONY: FORCE
 
 directory:
 	@mkdir -p $(BUILDDIR)
