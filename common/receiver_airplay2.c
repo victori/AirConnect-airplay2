@@ -1,0 +1,1120 @@
+/*
+ *  AirPlay 2 receiver backend — process supervisor, ACAP framed IPC,
+ *  metadata pipe parser, and the adapter state machine.
+ *
+ *  See LICENSE
+ *
+ *  One receiver owns one Shairport Sync child process with isolated config,
+ *  identity, IPC socket, metadata FIFO, and stream ownership. Ordered audio
+ *  boundaries come only from ACAP records on the single Unix socket; the
+ *  metadata pipe carries music metadata and volume, never audio
+ *  boundaries. Sender-driven remote control is not exposed by the pinned
+ *  receiver, so downstream-to-sender operations report unsupported.
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+
+#include "receiver_int.h"
+#include "receiver_airplay2.h"
+#include "stream_source.h"
+#include "cross_log.h"
+
+extern log_level util_loglevel;
+static log_level *loglevel = &util_loglevel;
+
+extern char **environ;
+
+/* ---------------------------------------------------------------- ACAP --- */
+#define ACAP_MAGIC      "ACAP"
+#define ACAP_HDR        80
+#define ACAP_MAX_PAYLOAD 65536
+#define ACAP_VERSION    1
+
+#define ACAP_BEGIN   1
+#define ACAP_PCM     2
+#define ACAP_FLUSH   3
+#define ACAP_END     4
+#define ACAP_FORMAT  5
+#define ACAP_PAUSE   6
+#define ACAP_RESUME  7
+
+/* phase 1 fixed output format */
+#define AP2_RATE     44100
+#define AP2_CHANNELS 2
+#define AP2_FORMAT_S16LE 1
+
+/* supervisor limits */
+#define STARTUP_TIMEOUT_MS   10000
+#define TERM_GRACE_MS        2000
+#define RESTART_DELAYS_S     { 1, 2, 4 }
+#define RESTART_MAX          3
+#define RESTART_WINDOW_S     600
+
+typedef struct {
+    uint16_t version;
+    uint16_t kind;
+    uint32_t payloadBytes;
+    uint32_t frames;
+    uint64_t childId;
+    uint64_t generation;
+    int64_t frameIndex;
+    int64_t presTimeNs;
+    uint64_t epoch;
+    uint32_t rate;
+    uint16_t channels;
+    uint16_t format;
+    uint32_t flags;
+    uint64_t uncertainty;
+    const uint8_t *pcm;
+    size_t pcmLen;
+} acap_record_t;
+
+typedef struct {
+    uint8_t buf[ACAP_HDR + ACAP_MAX_PAYLOAD];
+    size_t len;
+} acap_parser_t;
+
+/* ------------------------------------------------------------ helpers --- */
+static uint16_t rd16(const uint8_t *p) {
+    return (uint16_t) (p[0] | (p[1] << 8));
+}
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) |
+           ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+static uint64_t rd64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts = { .tv_sec = ms / 1000,
+                           .tv_nsec = (long) (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+static bool elapsed_ms(struct timespec *since, int limit_ms) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - since->tv_sec) * 1000 +
+           (now.tv_nsec - since->tv_nsec) / 1000000 >= limit_ms;
+}
+
+/* ------------------------------------------- public identity/volume ------- */
+bool receiver_airplay2_normalize_volume(double db, double *normalized) {
+    if (!isfinite(db)) return false;
+    if (db <= -30.0) *normalized = 0.0;
+    else if (db >= 0.0) *normalized = 1.0;
+    else *normalized = (db + 30.0) / 30.0;
+    return true;
+}
+
+void receiver_airplay2_derive_id(const char *app, const char *udn,
+                                 const uint8_t mac[6], uint8_t out[6]) {
+    /* FNV-1a over app:udn:mac; take six bytes; locally administered,
+     * unicast */
+    uint64_t h = 0xcbf29ce484222325ULL;
+    const char *parts[3] = { app != NULL ? app : "",
+                             udn != NULL ? udn : "", "" };
+    for (int p = 0; p < 3; p++) {
+        for (const char *s = parts[p]; s != NULL && *s != 0; s++) {
+            h ^= (uint8_t) *s;
+            h *= 0x100000001b3ULL;
+        }
+        h ^= ':';
+        h *= 0x100000001b3ULL;
+    }
+    if (mac != NULL) {
+        for (int i = 0; i < 6; i++) {
+            char hex[3];
+            snprintf(hex, sizeof(hex), "%02x", mac[i]);
+            h ^= (uint8_t) hex[0];
+            h *= 0x100000001b3ULL;
+            h ^= (uint8_t) hex[1];
+            h *= 0x100000001b3ULL;
+        }
+    }
+    for (int i = 0; i < 6; i++) out[i] = (uint8_t) (h >> (8 * i));
+    out[0] |= 0x02;
+    out[0] &= (uint8_t) ~0x01;
+}
+
+void receiver_airplay2_format_id(const uint8_t id[6], char out[13]) {
+    for (int i = 0; i < 6; i++) {
+        snprintf(out + 2 * i, 3, "%02x", id[i]);
+    }
+    out[12] = 0;
+}
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool receiver_airplay2_parse_id(const char *hex, uint8_t out[6]) {
+    if (hex == NULL || strlen(hex) != 12) return false;
+    for (int i = 0; i < 6; i++) {
+        int hi = hexval(hex[2 * i]), lo = hexval(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t) ((hi << 4) | lo);
+    }
+    return true;
+}
+
+/* ------------------------------------------------------- ACAP parser ------ */
+/* returns 1 record parsed, 0 need more bytes, -1 protocol error */
+static int acap_parse_one(const uint8_t *buf, size_t len, acap_record_t *out,
+                          size_t *consumed) {
+    if (len < ACAP_HDR) {
+        if (len >= 4 && memcmp(buf, ACAP_MAGIC, 4) != 0) return -1;
+        return 0;
+    }
+    if (memcmp(buf, ACAP_MAGIC, 4) != 0) return -1;
+
+    acap_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.version = rd16(buf + 4);
+    rec.kind = rd16(buf + 6);
+    rec.payloadBytes = rd32(buf + 8);
+    rec.frames = rd32(buf + 12);
+    rec.childId = rd64(buf + 16);
+    rec.generation = rd64(buf + 24);
+    rec.frameIndex = (int64_t) rd64(buf + 32);
+    rec.presTimeNs = (int64_t) rd64(buf + 40);
+    rec.epoch = rd64(buf + 48);
+    rec.rate = rd32(buf + 56);
+    rec.channels = rd16(buf + 60);
+    rec.format = rd16(buf + 62);
+    rec.flags = rd32(buf + 64);
+    /* buf+68 reserved must be zero */
+    rec.uncertainty = rd64(buf + 72);
+
+    if (rec.version != ACAP_VERSION) return -1;
+    if (rec.kind < ACAP_BEGIN || rec.kind > ACAP_RESUME) return -1;
+    if (rec.payloadBytes > ACAP_MAX_PAYLOAD) return -1;
+    if (rec.payloadBytes != 0 && rec.kind != ACAP_PCM) return -1;
+    if (rd32(buf + 68) != 0) return -1;
+    if (rec.kind == ACAP_PCM) {
+        /* payload_bytes == frames * channels * 2 without overflow */
+        if (rec.channels == 0 || rec.frames > ACAP_MAX_PAYLOAD / 8) return -1;
+        if (rec.payloadBytes != rec.frames * (uint32_t) rec.channels * 2u) {
+            return -1;
+        }
+    }
+    if (len < (size_t) ACAP_HDR + rec.payloadBytes) return 0;
+
+    rec.pcm = buf + ACAP_HDR;
+    rec.pcmLen = rec.payloadBytes;
+    *out = rec;
+    *consumed = (size_t) ACAP_HDR + rec.payloadBytes;
+    return 1;
+}
+
+/* --------------------------------------------------------- adapter ------- */
+enum ap2_state { SM_IDLE, SM_PREPARING, SM_PLAYING, SM_PAUSED };
+
+struct ap2 {
+    receiver_t *rx;
+    char exe[PATH_MAX];
+    char dir[PATH_MAX];
+    char cfgPath[PATH_MAX];
+    char sockPath[PATH_MAX];
+    char metaPath[PATH_MAX];
+    char errPath[PATH_MAX];
+    char idHex[13];
+
+    int listenFd, connFd, metaFd, errFd;
+    pid_t pid;
+    volatile bool closing;
+    bool intentionalRestart;
+
+    pthread_t readerT, metaT;
+    bool readerRunning, metaRunning;
+    uint16_t servicePort;
+
+    pthread_mutex_t smMutex;
+    enum ap2_state sm;
+    stream_source_t *source;
+    uint64_t sourceGen;   /* stream_source generation (adapter-allocated) */
+    uint64_t childGen;    /* child generation currently accepted */
+    bool playEmitted;
+    uint64_t childId;
+    bool haveFormat;
+
+    int restarts;
+    time_t restartWindowStart;
+    int restartIndex;
+
+    acap_parser_t parser;
+
+    char title[512], artist[512], album[512];
+    char *metaBuf;
+    size_t metaLen;
+};
+
+#define META_BUF_CAP (1024 * 1024)
+#define META_TEXT_CAP 4096
+
+/*----------------------------------------------------------------------------*/
+static void emit_simple(struct ap2 *ap, receiver_event_kind_t kind) {
+    receiver_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = kind;
+    (void) receiver_emit(ap->rx, &ev);
+}
+
+static void emit_url(struct ap2 *ap, receiver_event_kind_t kind,
+                     const char *url, uint64_t generation) {
+    receiver_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = kind;
+    ev.url = url;
+    ev.generation = generation;
+    (void) receiver_emit(ap->rx, &ev);
+}
+
+/* caller holds smMutex */
+static void close_source(struct ap2 *ap) {
+    if (ap->source != NULL) {
+        stream_source_close(ap->source);
+        ap->source = NULL;
+    }
+    ap->childGen = 0;
+    ap->playEmitted = false;
+}
+
+/* caller holds smMutex */
+static bool open_source(struct ap2 *ap, uint64_t childGeneration) {
+    ap->sourceGen++;   /* adapter-owned, monotonic, never reused */
+    ap->source = stream_source_open(receiver_host(ap->rx),
+                                    receiver_codec(ap->rx),
+                                    receiver_port_base(ap->rx),
+                                    receiver_port_range(ap->rx),
+                                    receiver_http_length(ap->rx),
+                                    ap->sourceGen,
+                                    receiver_http_callback(ap->rx),
+                                    receiver_owner(ap->rx));
+    if (ap->source == NULL) return false;
+    ap->childGen = childGeneration;
+    ap->playEmitted = false;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+static void reap_child(struct ap2 *ap) {
+    if (ap->pid > 0) {
+        int status;
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        /* the child must be gone before a new one is spawned: same
+         * identity, port and IPC socket; never forget a live pid */
+        while (waitpid(ap->pid, &status, WNOHANG) == 0) {
+            if (elapsed_ms(&start, TERM_GRACE_MS)) {
+                kill(ap->pid, SIGKILL);
+                waitpid(ap->pid, &status, 0);
+                break;
+            }
+            sleep_ms(10);
+        }
+        ap->pid = -1;
+    }
+}
+
+static void kill_child(struct ap2 *ap) {
+    if (ap->pid > 0) {
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        kill(ap->pid, SIGTERM);
+        int status;
+        while (!elapsed_ms(&start, TERM_GRACE_MS)) {
+            if (waitpid(ap->pid, &status, WNOHANG) == ap->pid) {
+                ap->pid = -1;
+                return;
+            }
+            sleep_ms(50);
+        }
+        kill(ap->pid, SIGKILL);
+        waitpid(ap->pid, &status, 0);
+        ap->pid = -1;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+static bool spawn_child(struct ap2 *ap) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+
+    if (ap->errFd >= 0) close(ap->errFd);
+    ap->errFd = open(ap->errPath, O_WRONLY | O_CREAT | O_APPEND, 0600);
+
+    if (posix_spawn_file_actions_init(&actions) != 0) return false;
+    if (ap->errFd >= 0) {
+        posix_spawn_file_actions_adddup2(&actions, ap->errFd, STDERR_FILENO);
+    }
+    posix_spawnattr_init(&attr);
+
+    /* pass through the environment plus the IPC endpoints */
+    size_t extra = 2;
+    size_t envc = 0;
+    while (environ[envc] != NULL) envc++;
+    char **envp = calloc(envc + extra + 1, sizeof(char *));
+    if (envp == NULL) {
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attr);
+        return false;
+    }
+    size_t n = 0;
+    char sockEnv[PATH_MAX + 16], metaEnv[PATH_MAX + 16];
+    snprintf(sockEnv, sizeof(sockEnv), "ACAP_SOCK=%s", ap->sockPath);
+    snprintf(metaEnv, sizeof(metaEnv), "ACAP_META=%s", ap->metaPath);
+    for (size_t i = 0; i < envc; i++) {
+        if (strncmp(environ[i], "ACAP_SOCK=", 10) != 0 &&
+            strncmp(environ[i], "ACAP_META=", 10) != 0) {
+            envp[n++] = environ[i];
+        }
+    }
+    envp[n++] = sockEnv;
+    envp[n++] = metaEnv;
+    envp[n] = NULL;
+
+    char *argv[] = { ap->exe, (char *) "-c", ap->cfgPath,
+                     (char *) "--service-type=airplay2", NULL };
+
+    pid_t pid;
+    int rc = posix_spawn(&pid, ap->exe, &actions, &attr, argv, envp);
+    free(envp);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) return false;
+    ap->pid = pid;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+static void write_config(struct ap2 *ap, const char *name,
+                         uint16_t servicePort) {
+    FILE *f = fopen(ap->cfgPath, "w");
+    if (f == NULL) return;
+    fprintf(f,
+        "# generated by AirConnect — do not edit\n"
+        "general = {\n"
+        "  name = \"%s\";\n"
+        "  service_type = \"airplay2\";\n"
+        "  output_backend = \"acap\";\n"
+        "  port = %u;\n"
+        "  airplay2_device_id = 0x%sL;\n"
+        "  nqptp_shared_memory_interface_name = \"/airconnect-%s\";\n"
+        "  ignore_volume_control = \"yes\";\n"
+        "};\n"
+        "acap = {\n"
+        "  socket = \"%s\";\n"
+        "  output_rate = %d;\n"
+        "  output_format = \"S16_LE\";\n"
+        "  output_channels = %d;\n"
+        "};\n"
+        "metadata = {\n"
+        "  enabled = \"yes\";\n"
+        "  pipe_name = \"%s\";\n"
+        "};\n",
+        name, servicePort, ap->idHex, ap->idHex,
+        ap->sockPath, AP2_RATE, AP2_CHANNELS, ap->metaPath);
+    fclose(f);
+}
+
+/*----------------------------------------------------------------------------*/
+static void handle_record(struct ap2 *ap, const acap_record_t *rec) {
+    LOG_DEBUG("[%p]: ACAP kind=%u child=%llx gen=%llu frames=%u",
+              ap->rx, rec->kind, (unsigned long long) rec->childId,
+              (unsigned long long) rec->generation, rec->frames);
+    pthread_mutex_lock(&ap->smMutex);
+
+    if (ap->childId != 0 && rec->childId != ap->childId &&
+        rec->kind != ACAP_BEGIN) {
+        /* record from a stale child */
+        pthread_mutex_unlock(&ap->smMutex);
+        return;
+    }
+
+    switch (rec->kind) {
+    case ACAP_FORMAT:
+        if (rec->rate != AP2_RATE || rec->channels != AP2_CHANNELS ||
+            rec->format != AP2_FORMAT_S16LE) {
+            ap->sm = SM_IDLE;
+            pthread_mutex_unlock(&ap->smMutex);
+            emit_simple(ap, RX_ERROR);
+            emit_simple(ap, RX_STOP);
+            return;
+        }
+        ap->haveFormat = true;
+        break;
+
+    case ACAP_BEGIN:
+        if (ap->sm != SM_IDLE) {
+            if (rec->childId == ap->childId &&
+                rec->generation == ap->childGen) {
+                break; /* duplicate begin: ignore */
+            }
+            /* a new producer generation closes the old stream first */
+            close_source(ap);
+            ap->sm = SM_IDLE;
+            pthread_mutex_unlock(&ap->smMutex);
+            emit_simple(ap, RX_STOP);
+            pthread_mutex_lock(&ap->smMutex);
+        }
+        ap->childId = rec->childId;
+        if (!open_source(ap, rec->generation)) {
+            pthread_mutex_unlock(&ap->smMutex);
+            emit_simple(ap, RX_ERROR);
+            return;
+        }
+        ap->sm = SM_PREPARING;
+        pthread_mutex_unlock(&ap->smMutex);
+        emit_simple(ap, RX_STREAM_START);
+        return;
+
+    case ACAP_PCM:
+        if (ap->sm == SM_IDLE || ap->source == NULL) break;
+        if (rec->generation != ap->childGen) break; /* stale generation */
+        {
+            bool ok = stream_source_write(ap->source, (const int16_t *) rec->pcm,
+                                          rec->frames, ap->sourceGen);
+            if (!ok) {
+                close_source(ap);
+                ap->sm = SM_IDLE;
+                pthread_mutex_unlock(&ap->smMutex);
+                emit_simple(ap, RX_ERROR);
+                emit_simple(ap, RX_STOP);
+                return;
+            }
+            if (!ap->playEmitted) {
+                ap->playEmitted = true;
+                ap->sm = SM_PLAYING;
+                char *url = strdup(stream_source_url(ap->source));
+                pthread_mutex_unlock(&ap->smMutex);
+                /* gen 0: the pipeline assigns it; producer staleness is
+                 * already enforced through childGen/sourceGen above */
+                emit_url(ap, RX_PLAY, url != NULL ? url : "", 0);
+                free(url);
+                return;
+            }
+        }
+        break;
+
+    case ACAP_FLUSH:
+        if (ap->sm == SM_IDLE) break;
+        if (receiver_flush_enabled(ap->rx)) {
+            close_source(ap);
+            {
+                bool ok = open_source(ap, rec->generation);
+                ap->sm = SM_PREPARING;
+                pthread_mutex_unlock(&ap->smMutex);
+                emit_url(ap, RX_FLUSH, NULL, 0);
+                if (!ok) emit_simple(ap, RX_ERROR);
+                return;
+            }
+        }
+        /* flush disabled (classic parity): keep the same URL so the player
+         * is never torn down; accept the child's new generation instead */
+        ap->childGen = rec->generation;
+        ap->sm = SM_PREPARING;
+        pthread_mutex_unlock(&ap->smMutex);
+        emit_url(ap, RX_FLUSH, NULL, 0);
+        return;
+
+    case ACAP_PAUSE:
+        pthread_mutex_unlock(&ap->smMutex);
+        emit_simple(ap, RX_PAUSE);
+        return;
+
+    case ACAP_RESUME:
+        {
+            char *url = ap->source != NULL
+                      ? strdup(stream_source_url(ap->source)) : NULL;
+            pthread_mutex_unlock(&ap->smMutex);
+            if (url != NULL) {
+                emit_url(ap, RX_PLAY, url, 0);
+                free(url);
+            }
+            return;
+        }
+
+    case ACAP_END:
+        if (ap->sm == SM_IDLE) break;
+        close_source(ap);
+        ap->sm = SM_IDLE;
+        pthread_mutex_unlock(&ap->smMutex);
+        emit_simple(ap, RX_STOP);
+        return;
+
+    default:
+        break;
+    }
+    pthread_mutex_unlock(&ap->smMutex);
+}
+
+/*----------------------------------------------------------------------------*/
+static bool restart_allowed(struct ap2 *ap) {
+    time_t now = time(NULL);
+    if (now - ap->restartWindowStart > RESTART_WINDOW_S) {
+        ap->restartWindowStart = now;
+        ap->restarts = 0;
+        ap->restartIndex = 0;
+    }
+    return ap->restarts < RESTART_MAX;
+}
+
+static const int restartDelays[] = RESTART_DELAYS_S;
+
+static void schedule_restart(struct ap2 *ap) {
+    if (!restart_allowed(ap)) return; /* leave failed until explicit action */
+    int delay = restartDelays[ap->restartIndex < RESTART_MAX
+                              ? ap->restartIndex : RESTART_MAX - 1];
+    ap->restarts++;
+    ap->restartIndex++;
+
+    for (int tick = 0; tick < delay * 10 && !ap->closing; tick++) {
+        sleep_ms(100);
+    }
+    if (ap->closing) return;
+
+    reap_child(ap);
+    ap->intentionalRestart = true;
+    if (spawn_child(ap)) {
+        ap->intentionalRestart = false;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+static void child_died(struct ap2 *ap) {
+    bool wasActive;
+
+    pthread_mutex_lock(&ap->smMutex);
+    wasActive = ap->sm != SM_IDLE;
+    close_source(ap);
+    ap->sm = SM_IDLE;
+    ap->childId = 0;
+    ap->haveFormat = false;
+    pthread_mutex_unlock(&ap->smMutex);
+
+    if (ap->connFd >= 0) {
+        close(ap->connFd);
+        ap->connFd = -1;
+    }
+    reap_child(ap);
+    if (ap->closing) return;
+
+    LOG_INFO("[%p]: child died, active=%d", ap->rx, wasActive);
+    if (wasActive) {
+        emit_simple(ap, RX_ERROR);
+        emit_simple(ap, RX_STOP);
+    }
+    schedule_restart(ap);
+}
+
+/*----------------------------------------------------------------------------*/
+static void *reader_thread(void *arg) {
+    struct ap2 *ap = (struct ap2 *) arg;
+
+    while (!ap->closing) {
+        struct pollfd pfd = { .fd = ap->listenFd, .events = POLLIN };
+        int ready = poll(&pfd, 1, 100);
+        if (ready <= 0) continue;
+
+        int fd = accept(ap->listenFd, NULL, NULL);
+        if (fd < 0) continue;
+        if (ap->connFd >= 0) close(ap->connFd); /* one consumer */
+        ap->connFd = fd;
+        ap->parser.len = 0;
+
+        while (!ap->closing) {
+            struct pollfd cfd = { .fd = ap->connFd, .events = POLLIN };
+            int r = poll(&cfd, 1, 100);
+            if (r < 0) break;
+            if (r == 0) continue;
+
+            ssize_t got = read(ap->connFd,
+                               ap->parser.buf + ap->parser.len,
+                               sizeof(ap->parser.buf) - ap->parser.len);
+            if (got == 0) break;               /* child exited/closed */
+            if (got < 0 && errno != EINTR) break;
+            if (got < 0) continue;
+            ap->parser.len += (size_t) got;
+
+            for (;;) {
+                acap_record_t rec;
+                size_t consumed = 0;
+                int res = acap_parse_one(ap->parser.buf, ap->parser.len,
+                                         &rec, &consumed);
+                if (res == 0) break;           /* need more bytes */
+                if (res < 0) {                 /* framing failure */
+                    LOG_ERROR("[%p]: ACAP framing failure, %zu buffered",
+                              ap->rx, ap->parser.len);
+                    pthread_mutex_lock(&ap->smMutex);
+                    bool active = ap->sm != SM_IDLE;
+                    close_source(ap);
+                    ap->sm = SM_IDLE;
+                    pthread_mutex_unlock(&ap->smMutex);
+                    emit_simple(ap, RX_ERROR);
+                    if (active) emit_simple(ap, RX_STOP);
+                    kill_child(ap);
+                    goto child_gone;
+                }
+                memmove(ap->parser.buf, ap->parser.buf + consumed,
+                        ap->parser.len - consumed);
+                ap->parser.len -= consumed;
+                handle_record(ap, &rec);
+            }
+        }
+child_gone:
+        if (ap->connFd >= 0) {
+            close(ap->connFd);
+            ap->connFd = -1;
+        }
+        child_died(ap);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------ metadata pipe ---- */
+static const char *meta_find(const char *hay, const char *tag,
+                             const char **valEnd) {
+    char open[64], close[64];
+    snprintf(open, sizeof(open), "<%s", tag);
+    snprintf(close, sizeof(close), "</%s>", tag);
+    const char *p = strstr(hay, open);
+    if (p == NULL) return NULL;
+    p = strchr(p, '>');
+    if (p == NULL) return NULL;
+    p++;
+    const char *e = strstr(p, close);
+    if (e == NULL) return NULL;
+    *valEnd = e;
+    return p;
+}
+
+static int b64val(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static size_t b64_decode(const char *in, size_t inLen, char *out,
+                         size_t outCap) {
+    size_t o = 0;
+    int quad[4], qi = 0;
+    for (size_t i = 0; i < inLen; i++) {
+        int v = b64val((unsigned char) in[i]);
+        if (v < 0) continue; /* skip padding and whitespace */
+        quad[qi++] = v;
+        if (qi == 4) {
+            if (o + 3 > outCap) break;
+            out[o++] = (char) ((quad[0] << 2) | (quad[1] >> 4));
+            out[o++] = (char) ((quad[1] << 4) | (quad[2] >> 2));
+            out[o++] = (char) ((quad[2] << 6) | quad[3]);
+            qi = 0;
+        }
+    }
+    /* trailing partial group: drop padding artifacts beyond real chars */
+    if (qi >= 2) {
+        if (o + 1 <= outCap) out[o++] = (char) ((quad[0] << 2) | (quad[1] >> 4));
+        if (qi == 3 && o + 1 <= outCap) {
+            out[o++] = (char) ((quad[1] << 4) | (quad[2] >> 2));
+        }
+    }
+    if (o == outCap) o = outCap - 1;
+    out[o] = 0;
+    return o;
+}
+
+static void meta_copy(char *dst, size_t cap, const char *src, size_t len) {
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = 0;
+}
+
+static void emit_metadata(struct ap2 *ap) {
+    receiver_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = RX_METADATA;
+    ev.title = ap->title[0] ? ap->title : NULL;
+    ev.artist = ap->artist[0] ? ap->artist : NULL;
+    ev.album = ap->album[0] ? ap->album : NULL;
+    (void) receiver_emit(ap->rx, &ev);
+}
+
+static void meta_process_item(struct ap2 *ap, char *item) {
+    const char *end;
+    const char *type = meta_find(item, "type", &end);
+    if (type == NULL) return; /* malformed: recover at next boundary */
+    char typeS[8], codeS[8];
+    meta_copy(typeS, sizeof(typeS), type, (size_t) (end - type));
+    const char *code = meta_find(item, "code", &end);
+    if (code == NULL) return;
+    meta_copy(codeS, sizeof(codeS), code, (size_t) (end - code));
+    if (strcmp(typeS, "ssnc") != 0) return;
+
+    const char *data = meta_find(item, "data", &end);
+    char decoded[META_TEXT_CAP];
+    if (data != NULL) {
+        b64_decode(data, (size_t) (end - data), decoded, sizeof(decoded));
+    } else {
+        decoded[0] = 0;
+    }
+
+    if (!strcmp(codeS, "pvol")) {
+        double cur, max, min, sil;
+        if (sscanf(decoded, "%lf,%lf,%lf,%lf", &cur, &max, &min, &sil) == 4) {
+            double norm;
+            if (receiver_airplay2_normalize_volume(cur, &norm)) {
+                receiver_event_t ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.kind = RX_VOLUME;
+                ev.volume = norm;
+                (void) receiver_emit(ap->rx, &ev);
+            }
+        }
+    } else if (!strcmp(codeS, "mdst")) {
+        meta_copy(ap->title, sizeof(ap->title), decoded, strlen(decoded));
+        emit_metadata(ap);
+    } else if (!strcmp(codeS, "mast")) {
+        meta_copy(ap->artist, sizeof(ap->artist), decoded, strlen(decoded));
+        emit_metadata(ap);
+    } else if (!strcmp(codeS, "asal")) {
+        meta_copy(ap->album, sizeof(ap->album), decoded, strlen(decoded));
+        emit_metadata(ap);
+    }
+}
+
+static void *meta_thread(void *arg) {
+    struct ap2 *ap = (struct ap2 *) arg;
+
+    while (!ap->closing) {
+        struct pollfd pfd = { .fd = ap->metaFd, .events = POLLIN };
+        int ready = poll(&pfd, 1, 100);
+        if (ready <= 0) continue;
+
+        ssize_t got = read(ap->metaFd, ap->metaBuf + ap->metaLen,
+                           META_BUF_CAP - 1 - ap->metaLen);
+        if (got <= 0) {
+            if (got < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            /* writer gone: reopen for the next child */
+            sleep_ms(100);
+            continue;
+        }
+        ap->metaLen += (size_t) got;
+        ap->metaBuf[ap->metaLen] = 0;
+
+        char *nl;
+        while ((nl = strchr(ap->metaBuf, '\n')) != NULL) {
+            *nl = 0;
+            meta_process_item(ap, ap->metaBuf);
+            size_t used = (size_t) (nl - ap->metaBuf) + 1;
+            memmove(ap->metaBuf, ap->metaBuf + used, ap->metaLen - used);
+            ap->metaLen -= used;
+            ap->metaBuf[ap->metaLen] = 0;
+        }
+        if (ap->metaLen > META_BUF_CAP / 2) {
+            /* unterminated item: bounded memory, drop and resync */
+            ap->metaLen = 0;
+            ap->metaBuf[0] = 0;
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------ backend ops ------ */
+static bool ap2_create(receiver_t *receiver, const receiver_config_t *config) {
+    struct ap2 *ap = calloc(1, sizeof(*ap));
+    if (ap == NULL) return false;
+
+    ap->rx = receiver;
+    ap->listenFd = ap->connFd = ap->metaFd = ap->errFd = -1;
+    ap->pid = -1;
+    ap->sm = SM_IDLE;
+    pthread_mutex_init(&ap->smMutex, NULL);
+
+    const char *exe = receiver_executable(receiver);
+    if (exe == NULL || exe[0] != '/') {
+        free(ap);
+        return false; /* absolute paths only */
+    }
+    snprintf(ap->exe, sizeof(ap->exe), "%s", exe);
+
+    const uint8_t *id = receiver_airplay2_id(receiver);
+    uint8_t derived[6];
+    if (id[0] == 0 && id[1] == 0 && id[2] == 0 &&
+        id[3] == 0 && id[4] == 0 && id[5] == 0) {
+        receiver_airplay2_derive_id(config->model, NULL, receiver_mac(receiver),
+                                    derived);
+        id = derived;
+    }
+    receiver_airplay2_format_id(id, ap->idHex);
+
+    const char *root = receiver_runtime_root(receiver);
+    if (root == NULL) {
+        free(ap);
+        return false;
+    }
+    snprintf(ap->dir, sizeof(ap->dir), "%s/%s", root, ap->idHex);
+    if (mkdir(ap->dir, 0700) != 0 && errno != EEXIST) {
+        free(ap);
+        return false;
+    }
+    snprintf(ap->cfgPath, sizeof(ap->cfgPath), "%s/shairport-sync.conf",
+             ap->dir);
+    snprintf(ap->sockPath, sizeof(ap->sockPath), "%s/ipc.sock", ap->dir);
+    snprintf(ap->metaPath, sizeof(ap->metaPath), "%s/metadata", ap->dir);
+    snprintf(ap->errPath, sizeof(ap->errPath), "%s/stderr.log", ap->dir);
+
+    ap->metaBuf = malloc(META_BUF_CAP);
+    if (ap->metaBuf == NULL) {
+        free(ap);
+        return false;
+    }
+    receiver_set_backend_state(receiver, ap);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+static bool version_check(struct ap2 *ap) {
+    int fds[2];
+    if (pipe(fds) != 0) return false;
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions, fds[0]);
+    posix_spawnattr_init(&attr);
+
+    char *argv[] = { ap->exe, (char *) "-V", NULL };
+    pid_t pid;
+    int rc = posix_spawn(&pid, ap->exe, &actions, &attr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    close(fds[1]);
+    if (rc != 0) {
+        close(fds[0]);
+        return false;
+    }
+
+    char out[512];
+    size_t len = 0;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int status = 0;
+    bool reaped = false;
+    while (!elapsed_ms(&start, STARTUP_TIMEOUT_MS)) {
+        if (len < sizeof(out) - 1) {
+            ssize_t n = read(fds[0], out + len, sizeof(out) - 1 - len);
+            if (n > 0) len += (size_t) n;
+        }
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+            reaped = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    close(fds[0]);
+    if (!reaped) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        return false;
+    }
+    out[len] = 0;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+           strstr(out, "ACAP1") != NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+static bool ap2_start(receiver_t *receiver) {
+    struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
+
+    if (!version_check(ap)) return false;
+
+    uint16_t servicePort = receiver_airplay2_port(receiver);
+    if (servicePort == 0) {
+        /* no configured port: claim an ephemeral one so the generated
+         * config never carries port = 0 */
+        int probe = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = receiver_host(receiver).s_addr;
+        if (probe >= 0 &&
+            bind(probe, (struct sockaddr *) &a, sizeof(a)) == 0) {
+            socklen_t n = sizeof(a.sin_port);
+            if (getsockname(probe, (struct sockaddr *) &a, &n) == 0) {
+                servicePort = ntohs(a.sin_port);
+            }
+        }
+        if (probe >= 0) close(probe);
+        if (servicePort == 0) servicePort = 5000; /* last-resort default */
+    }
+    ap->servicePort = servicePort;
+
+    write_config(ap, receiver_name(receiver), servicePort);
+
+    unlink(ap->sockPath);
+    ap->listenFd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (ap->listenFd < 0) return false;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ap->sockPath);
+    if (bind(ap->listenFd, (struct sockaddr *) &addr, sizeof(addr)) != 0 ||
+        listen(ap->listenFd, 2) != 0) {
+        close(ap->listenFd);
+        ap->listenFd = -1;
+        return false;
+    }
+    chmod(ap->sockPath, 0600);
+
+    unlink(ap->metaPath);
+    if (mkfifo(ap->metaPath, 0600) != 0 && errno != EEXIST) {
+        close(ap->listenFd);
+        ap->listenFd = -1;
+        return false;
+    }
+    ap->metaFd = open(ap->metaPath, O_RDWR | O_NONBLOCK);
+    if (ap->metaFd < 0) {
+        close(ap->listenFd);
+        ap->listenFd = -1;
+        return false;
+    }
+
+    ap->closing = false;
+    if (!spawn_child(ap)) {
+        close(ap->metaFd);
+        ap->metaFd = -1;
+        close(ap->listenFd);
+        ap->listenFd = -1;
+        return false;
+    }
+
+    ap->restartWindowStart = time(NULL);
+    if (pthread_create(&ap->readerT, NULL, reader_thread, ap) != 0) {
+        kill_child(ap);
+        close(ap->metaFd);   ap->metaFd = -1;
+        close(ap->listenFd); ap->listenFd = -1;
+        if (ap->errFd >= 0) { close(ap->errFd); ap->errFd = -1; }
+        unlink(ap->sockPath);
+        unlink(ap->metaPath);
+        return false;
+    }
+    ap->readerRunning = true;
+    if (pthread_create(&ap->metaT, NULL, meta_thread, ap) != 0) {
+        ap->closing = true;
+        kill_child(ap);
+        pthread_join(ap->readerT, NULL);
+        ap->readerRunning = false;
+        close(ap->metaFd);   ap->metaFd = -1;
+        close(ap->listenFd); ap->listenFd = -1;
+        if (ap->errFd >= 0) { close(ap->errFd); ap->errFd = -1; }
+        unlink(ap->sockPath);
+        unlink(ap->metaPath);
+        return false;
+    }
+    ap->metaRunning = true;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+static void ap2_stop(receiver_t *receiver) {
+    struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
+
+    ap->closing = true;
+    if (ap->connFd >= 0) shutdown(ap->connFd, SHUT_RDWR);
+
+    if (ap->readerRunning) pthread_join(ap->readerT, NULL);
+    ap->readerRunning = false;
+    if (ap->metaRunning) pthread_join(ap->metaT, NULL);
+    ap->metaRunning = false;
+
+    kill_child(ap);
+
+    pthread_mutex_lock(&ap->smMutex);
+    close_source(ap);
+    ap->sm = SM_IDLE;
+    pthread_mutex_unlock(&ap->smMutex);
+
+    if (ap->listenFd >= 0) { close(ap->listenFd); ap->listenFd = -1; }
+    if (ap->connFd >= 0) { close(ap->connFd); ap->connFd = -1; }
+    if (ap->metaFd >= 0) { close(ap->metaFd); ap->metaFd = -1; }
+    if (ap->errFd >= 0) { close(ap->errFd); ap->errFd = -1; }
+    unlink(ap->sockPath);
+    unlink(ap->metaPath);
+}
+
+/*----------------------------------------------------------------------------*/
+static void ap2_set_name(receiver_t *receiver, const char *name) {
+    struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
+    write_config(ap, name, ap->servicePort != 0
+                           ? ap->servicePort : receiver_airplay2_port(receiver));
+    /* re-advertising the new name requires a child restart, but never tear
+     * down an active session for a rename: the new name applies at the
+     * next natural restart */
+    pthread_mutex_lock(&ap->smMutex);
+    bool idle = ap->sm == SM_IDLE;
+    pthread_mutex_unlock(&ap->smMutex);
+    if (idle && ap->pid > 0 && !ap->closing) {
+        ap->intentionalRestart = true;
+        kill_child(ap);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+static bool ap2_set_volume(receiver_t *receiver, double volume) {
+    (void) receiver; (void) volume;
+    /* sender-side feedback needs a verified Shairport remote-control
+     * facility; the pinned build does not expose one: unsupported */
+    return false;
+}
+
+static bool ap2_notify(receiver_t *receiver, receiver_event_kind_t kind) {
+    (void) receiver; (void) kind;
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+static void ap2_destroy(receiver_t *receiver) {
+    struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
+    if (ap == NULL) return;
+    free(ap->metaBuf);
+    free(ap);
+    receiver_set_backend_state(receiver, NULL);
+}
+
+/*----------------------------------------------------------------------------*/
+const receiver_backend_ops_t receiver_airplay2_ops = {
+    .create = ap2_create,
+    .start = ap2_start,
+    .stop = ap2_stop,
+    .set_name = ap2_set_name,
+    .set_volume = ap2_set_volume,
+    .notify = ap2_notify,
+    .destroy = ap2_destroy,
+};
