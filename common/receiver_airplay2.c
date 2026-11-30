@@ -13,6 +13,7 @@
  */
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
@@ -185,7 +186,7 @@ struct ap2 {
 
     int listenFd, connFd, metaFd, errFd;
     pid_t pid;
-    volatile bool closing;
+    _Atomic bool closing;
     uint32_t spawnSeq;        /* bumped per spawn; childMutex */
     uint32_t intentionalSeq;  /* spawnSeq whose exit is operator-expected */
 
@@ -450,6 +451,10 @@ static void handle_record(struct ap2 *ap, const acap_record_t *rec) {
     case ACAP_FORMAT:
         if (rec->rate != AP2_RATE || rec->channels != AP2_CHANNELS ||
             rec->format != AP2_FORMAT_S16LE) {
+            /* unsupported format mid-stream: the live source must go,
+             * or a later BEGIN overwrites the orphaned handle */
+            close_source(ap);
+            ap->haveFormat = false;
             ap->sm = SM_IDLE;
             pthread_mutex_unlock(&ap->smMutex);
             emit_simple(ap, RX_ERROR);
@@ -460,6 +465,14 @@ static void handle_record(struct ap2 *ap, const acap_record_t *rec) {
         break;
 
     case ACAP_BEGIN:
+        if (!ap->haveFormat) {
+            /* producer violated FORMAT-before-BEGIN: reject the session
+             * without opening an encoder for an unknown geometry */
+            pthread_mutex_unlock(&ap->smMutex);
+            emit_simple(ap, RX_ERROR);
+            emit_simple(ap, RX_STOP);
+            return;
+        }
         if (ap->sm != SM_IDLE) {
             if (rec->childId == ap->childId &&
                 rec->generation == ap->childGen) {
@@ -619,27 +632,34 @@ static void schedule_restart(struct ap2 *ap) {
         /* operator-initiated restart (rename): must not consume the
          * crash-restart budget (N3) */
         reap_child(ap);
-        if (!ap->closing) (void) spawn_child(ap);
-        return;
+        if (ap->closing) return;
+        if (spawn_child(ap)) return;
+        LOG_ERROR("[%p]: rename restart failed to spawn; falling back to"
+                  " the crash budget", ap->rx);
     }
-    if (!restart_allowed(ap)) {
-        LOG_ERROR("[%p]: AirPlay 2 child crashed %d times within %d s;"
-                  " leaving receiver failed until it is restarted", ap,
-                  ap->restarts, RESTART_WINDOW_S);
-        return;
-    }
-    int delay = restartDelays[ap->restartIndex < RESTART_MAX
-                              ? ap->restartIndex : RESTART_MAX - 1];
-    ap->restarts++;
-    ap->restartIndex++;
+    for (;;) {
+        if (ap->closing) return;
+        if (!restart_allowed(ap)) {
+            LOG_ERROR("[%p]: AirPlay 2 child crashed %d times within %d s;"
+                      " leaving receiver failed until it is restarted", ap,
+                      ap->restarts, RESTART_WINDOW_S);
+            return;
+        }
+        int delay = restartDelays[ap->restartIndex < RESTART_MAX
+                                  ? ap->restartIndex : RESTART_MAX - 1];
+        ap->restarts++;
+        ap->restartIndex++;
 
-    for (int tick = 0; tick < delay * 10 && !ap->closing; tick++) {
-        sleep_ms(100);
-    }
-    if (ap->closing) return;
+        for (int tick = 0; tick < delay * 10 && !ap->closing; tick++) {
+            sleep_ms(100);
+        }
+        if (ap->closing) return;
 
-    reap_child(ap);
-    (void) spawn_child(ap);
+        reap_child(ap);
+        if (spawn_child(ap)) return;
+        LOG_ERROR("[%p]: child spawn failed (attempt %d/%d), retrying",
+                  ap->rx, ap->restarts, RESTART_MAX);
+    }
 }
 
 /*----------------------------------------------------------------------------*/
@@ -670,13 +690,37 @@ static void child_died(struct ap2 *ap) {
 }
 
 /*----------------------------------------------------------------------------*/
+/* nonblocking check that the current child is already dead; consumes its
+ * exit status so a later reap_child() sees no live pid */
+static bool child_exited(struct ap2 *ap) {
+    bool gone = false;
+    pthread_mutex_lock(&ap->childMutex);
+    if (ap->pid > 0) {
+        int status;
+        if (waitpid(ap->pid, &status, WNOHANG) == ap->pid) {
+            ap->pid = -1;
+            gone = true;
+        }
+    }
+    pthread_mutex_unlock(&ap->childMutex);
+    return gone;
+}
+
+/*----------------------------------------------------------------------------*/
 static void *reader_thread(void *arg) {
     struct ap2 *ap = (struct ap2 *) arg;
 
     while (!ap->closing) {
         struct pollfd pfd = { .fd = ap->listenFd, .events = POLLIN };
         int ready = poll(&pfd, 1, 100);
-        if (ready <= 0) continue;
+        if (ready < 0) continue;
+        if (ready == 0) {
+            /* no connection yet: a child that dies during config
+             * parsing would otherwise leave the receiver "started"
+             * forever with nobody reaping or respawning it */
+            if (child_exited(ap)) goto child_gone;
+            continue;
+        }
 
         int fd = accept(ap->listenFd, NULL, NULL);
         if (fd >= 0) (void) fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -684,6 +728,9 @@ static void *reader_thread(void *arg) {
         if (ap->connFd >= 0) close(ap->connFd); /* one consumer */
         ap->connFd = fd;
         ap->parser.len = 0;
+        pthread_mutex_lock(&ap->smMutex);
+        ap->haveFormat = false;   /* FORMAT/BEGIN order is per connection */
+        pthread_mutex_unlock(&ap->smMutex);
 
         while (!ap->closing) {
             struct pollfd cfd = { .fd = ap->connFd, .events = POLLIN };
@@ -718,10 +765,13 @@ static void *reader_thread(void *arg) {
                     kill_child(ap);
                     goto child_gone;
                 }
+                /* rec.pcm aliases parser.buf: deliver before compacting
+                 * or a coalesced second record overwrites the first's
+                 * samples while its frame count survives */
+                handle_record(ap, &rec);
                 memmove(ap->parser.buf, ap->parser.buf + consumed,
                         ap->parser.len - consumed);
                 ap->parser.len -= consumed;
-                handle_record(ap, &rec);
             }
         }
 child_gone:
@@ -1044,10 +1094,24 @@ static bool version_check(struct ap2 *ap) {
     clock_gettime(CLOCK_MONOTONIC, &start);
     int status = 0;
     bool reaped = false;
+    (void) fcntl(fds[0], F_SETFL, O_NONBLOCK);
     while (!elapsed_ms(&start, STARTUP_TIMEOUT_MS)) {
-        if (len < sizeof(out) - 1) {
-            ssize_t n = read(fds[0], out + len, sizeof(out) - 1 - len);
-            if (n > 0) len += (size_t) n;
+        char scratch[256];
+        for (;;) {   /* drain even after the capture buffer fills: a
+                     * stalled probe must never wedge this read */
+            if (elapsed_ms(&start, STARTUP_TIMEOUT_MS)) break;
+            ssize_t n = read(fds[0], scratch, sizeof(scratch));
+            if (n > 0) {
+                size_t room = sizeof(out) - 1 - len;
+                size_t take = (size_t) n < room ? (size_t) n : room;
+                if (take > 0) {
+                    memcpy(out + len, scratch, take);
+                    len += take;
+                }
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+            break;   /* EOF or error: nothing more will come */
         }
         if (waitpid(pid, &status, WNOHANG) == pid) {
             reaped = true;
@@ -1083,13 +1147,17 @@ static bool ap2_start(receiver_t *receiver) {
         a.sin_addr.s_addr = receiver_host(receiver).s_addr;
         if (probe >= 0 &&
             bind(probe, (struct sockaddr *) &a, sizeof(a)) == 0) {
-            socklen_t n = sizeof(a.sin_port);
+            socklen_t n = sizeof(a);
             if (getsockname(probe, (struct sockaddr *) &a, &n) == 0) {
                 servicePort = ntohs(a.sin_port);
             }
         }
         if (probe >= 0) close(probe);
-        if (servicePort == 0) servicePort = 5000; /* last-resort default */
+        if (servicePort == 0) {
+            LOG_ERROR("[%p]: cannot claim an automatic AirPlay 2 service"
+                      " port", receiver);
+            return false;
+        }
     }
     ap->servicePort = servicePort;
 
@@ -1172,7 +1240,8 @@ static void ap2_stop(receiver_t *receiver) {
     struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
 
     ap->closing = true;
-    if (ap->connFd >= 0) shutdown(ap->connFd, SHUT_RDWR);
+    /* connFd belongs to the reader: it closes it itself and its 100 ms
+     * poll bounds the wakeup; touching it here can hit a recycled fd */
 
     if (ap->readerRunning) pthread_join(ap->readerT, NULL);
     ap->readerRunning = false;
@@ -1197,8 +1266,15 @@ static void ap2_stop(receiver_t *receiver) {
 /*----------------------------------------------------------------------------*/
 static void ap2_set_name(receiver_t *receiver, const char *name) {
     struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
-    write_config(ap, name, ap->servicePort != 0
-                           ? ap->servicePort : receiver_airplay2_port(receiver));
+    if (!write_config(ap, name, ap->servicePort != 0
+                          ? ap->servicePort
+                          : receiver_airplay2_port(receiver))) {
+        /* a restart into an unwritten config would re-advertise the old
+         * name; keep the current child running */
+        LOG_ERROR("[%p]: rename config write failed; keeping current"
+                  " child", receiver);
+        return;
+    }
     /* re-advertising the new name requires a child restart, but never tear
      * down an active session for a rename: the new name applies at the
      * next natural restart */
@@ -1206,10 +1282,16 @@ static void ap2_set_name(receiver_t *receiver, const char *name) {
     bool idle = ap->sm == SM_IDLE;
     pthread_mutex_unlock(&ap->smMutex);
     pthread_mutex_lock(&ap->childMutex);
-    bool live = ap->pid > 0;
-    if (live && !ap->closing) ap->intentionalSeq = ap->spawnSeq;
+    /* intent pairs one-to-one with an actual termination request: a live
+     * child that keeps streaming must not carry a marker that would
+     * exempt its next crash from the restart budget */
+    bool restartNow = idle && ap->pid > 0 && !ap->closing;
+    if (restartNow) ap->intentionalSeq = ap->spawnSeq;
+    if (restartNow) kill(ap->pid, SIGTERM);
     pthread_mutex_unlock(&ap->childMutex);
-    if (idle && live && !ap->closing) kill_child(ap);
+    /* the reader stays the single child supervisor: it observes EOF or
+     * the exit (a local reap here would hide pre-connect deaths) and
+     * respawns without consuming the crash budget */
 }
 
 /*----------------------------------------------------------------------------*/
