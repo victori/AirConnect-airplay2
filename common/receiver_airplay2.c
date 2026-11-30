@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -155,7 +156,8 @@ static int acap_parse_one(const uint8_t *buf, size_t len, acap_record_t *out,
     if (rec.kind == ACAP_PCM) {
         /* payload_bytes == frames * channels * 2 without overflow */
         if (rec.frames == 0) return -1;  /* stream_source rejects these */
-        if (rec.channels == 0 ||
+        if (rec.channels != AP2_CHANNELS || rec.rate != AP2_RATE ||
+            rec.format != AP2_FORMAT_S16LE ||
             rec.frames > ACAP_MAX_PAYLOAD / ((uint32_t) rec.channels * 2u))
             return -1;
         if (rec.payloadBytes != rec.frames * (uint32_t) rec.channels * 2u) {
@@ -184,7 +186,7 @@ struct ap2 {
     char errPath[PATH_MAX];
     char idHex[13];
 
-    int listenFd, connFd, metaFd, errFd;
+    int dirFd, listenFd, connFd, metaFd, errFd;
     pid_t pid;
     _Atomic bool closing;
     uint32_t spawnSeq;        /* bumped per spawn; childMutex */
@@ -393,12 +395,17 @@ static void conf_escape(const char *in, char *out, size_t cap) {
 static bool write_config(struct ap2 *ap, const char *name,
                          uint16_t servicePort) {
     char safeName[1024];
+    char safeSocket[2 * sizeof(((struct sockaddr_un *)0)->sun_path) + 2];
+    char safePipe[sizeof(safeSocket)];
     conf_escape(name, safeName, sizeof(safeName));
+    conf_escape(ap->sockPath, safeSocket, sizeof(safeSocket));
+    conf_escape(ap->metaPath, safePipe, sizeof(safePipe));
     /* never follow a symlink planted at the predictable config path (N6) */
     int cfgFd = open(ap->cfgPath, O_WRONLY | O_CREAT | O_TRUNC |
                      O_NOFOLLOW | O_CLOEXEC, 0600);
     FILE *f = cfgFd >= 0 ? fdopen(cfgFd, "w") : NULL;
     if (f == NULL) {
+        if (cfgFd >= 0) close(cfgFd);
         LOG_ERROR("[%p]: cannot write receiver config %s: %s", ap,
                   ap->cfgPath, strerror(errno));
         return false;
@@ -424,8 +431,8 @@ static bool write_config(struct ap2 *ap, const char *name,
         "  pipe_name = \"%s\";\n"
         "};\n",
         safeName, servicePort, ap->idHex,
-        ap->sockPath, AP2_RATE, AP2_CHANNELS, ap->metaPath,
-        receiver_metadata_enabled(ap->rx) ? "yes" : "no");
+        safeSocket, AP2_RATE, AP2_CHANNELS,
+        receiver_metadata_enabled(ap->rx) ? "yes" : "no", safePipe);
     if (fclose(f) != 0) {
         LOG_ERROR("[%p]: error writing receiver config %s", ap, ap->cfgPath);
         return false;
@@ -818,14 +825,14 @@ static bool b64_decode(const char *in, size_t inLen, char *out,
                        size_t outCap, size_t *outLen) {
     size_t o = 0;
     int quad[4], qi = 0;
-    bool sawPad = false;
+    unsigned padding = 0;
     bool truncated = false;
     *outLen = 0;
     for (size_t i = 0; i < inLen; i++) {
         char c = in[i];
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        if (c == '=') { sawPad = true; continue; }
-        if (sawPad) return false;          /* payload after padding */
+        if (c == '=') { if (++padding > 2) return false; continue; }
+        if (padding) return false;          /* payload after padding */
         int v = b64val((unsigned char) c);
         if (v < 0) return false;           /* not base64 */
         quad[qi++] = v;
@@ -837,7 +844,7 @@ static bool b64_decode(const char *in, size_t inLen, char *out,
             out[o++] = (char) ((quad[2] << 6) | quad[3]);
         }
     }
-    if (qi == 1) return false;             /* impossible tail */
+    if (qi == 1 || (qi + padding) % 4 != 0 || truncated) return false;             /* impossible tail */
     if (!truncated && qi >= 2 && o + 1 < outCap) {
         out[o++] = (char) ((quad[0] << 2) | (quad[1] >> 4));
         if (qi == 3 && o + 1 < outCap) out[o++] = (char) ((quad[1] << 4) |
@@ -868,25 +875,24 @@ static void meta_process_item(struct ap2 *ap, char *item) {
     const char *end;
     const char *type = meta_find(item, "type", &end);
     if (type == NULL) return; /* malformed: recover at next boundary */
-    char typeS[8], codeS[8];
-    meta_copy(typeS, sizeof(typeS), type, (size_t) (end - type));
+    if (end - type != 8) return;
     const char *code = meta_find(item, "code", &end);
-    if (code == NULL) return;
-    meta_copy(codeS, sizeof(codeS), code, (size_t) (end - code));
-    if (strcmp(typeS, "ssnc") != 0) return;
+    if (code == NULL || end - code != 8) return;
+    bool volume = !memcmp(type, "73736e63", 8) && !memcmp(code, "70766f6c", 8);
+    bool core = !memcmp(type, "636f7265", 8);
+    char *field = NULL;
+    if (core && !memcmp(code, "6d696e6d", 8)) field = ap->title;  /* minm */
+    if (core && !memcmp(code, "61736172", 8)) field = ap->artist; /* asar */
+    if (core && !memcmp(code, "6173616c", 8)) field = ap->album;  /* asal */
+    if (!volume && field == NULL) return;
 
-    /* advertised <length> is the raw byte count of the payload */
-    long advertised = -1;
-    const char *lenEnd;
-    const char *lenS = meta_find(item, "length", &lenEnd);
-    if (lenS != NULL && lenEnd > lenS) {
-        long v = 0;
-        bool digits = true;
-        for (const char *p = lenS; p < lenEnd; p++) {
-            if (*p < '0' || *p > '9') { digits = false; break; }
-            v = v * 10 + (*p - '0');
-        }
-        if (digits) advertised = v;
+    const char *length = meta_find(item, "length", &end);
+    if (length == NULL || length == end) return;
+    size_t advertised = 0;
+    for (const char *p = length; p < end; p++) {
+        if (*p < '0' || *p > '9') return;
+        advertised = advertised * 10 + (size_t)(*p - '0');
+        if (advertised >= META_TEXT_CAP) return;
     }
 
     const char *data = meta_find(item, "data", &end);
@@ -897,20 +903,14 @@ static void meta_process_item(struct ap2 *ap, char *item) {
          * stream parser recovers at the next boundary */
         if (!b64_decode(data, (size_t) (end - data), decoded,
                         sizeof(decoded), &decodedLen)) {
-            LOG_DEBUG("[%p]: metadata %s/%s dropped: malformed base64",
-                      ap, typeS, codeS);
             return;
         }
     } else {
         decoded[0] = 0;
     }
-    if (advertised >= 0 && (long) decodedLen != advertised) {
-        LOG_DEBUG("[%p]: metadata %s/%s dropped: length %zu != %ld",
-                  ap, typeS, codeS, decodedLen, advertised);
-        return;
-    }
+    if (decodedLen != advertised) return;
 
-    if (!strcmp(codeS, "pvol")) {
+    if (volume) {
         double cur, max, min, sil;
         if (sscanf(decoded, "%lf,%lf,%lf,%lf", &cur, &max, &min, &sil) == 4) {
             double norm;
@@ -922,14 +922,8 @@ static void meta_process_item(struct ap2 *ap, char *item) {
                 (void) receiver_emit(ap->rx, &ev);
             }
         }
-    } else if (!strcmp(codeS, "mdst")) {
-        meta_copy(ap->title, sizeof(ap->title), decoded, strlen(decoded));
-        emit_metadata(ap);
-    } else if (!strcmp(codeS, "mast")) {
-        meta_copy(ap->artist, sizeof(ap->artist), decoded, strlen(decoded));
-        emit_metadata(ap);
-    } else if (!strcmp(codeS, "asal")) {
-        meta_copy(ap->album, sizeof(ap->album), decoded, strlen(decoded));
+    } else {
+        meta_copy(field, sizeof(ap->title), decoded, decodedLen);
         emit_metadata(ap);
     }
 }
@@ -964,11 +958,16 @@ static void *meta_thread(void *arg) {
         ap->metaLen += (size_t) got;
         ap->metaBuf[ap->metaLen] = 0;
 
-        char *nl;
-        while ((nl = strchr(ap->metaBuf, '\n')) != NULL) {
-            *nl = 0;
-            meta_process_item(ap, ap->metaBuf);
-            size_t used = (size_t) (nl - ap->metaBuf) + 1;
+        char *end;
+        while ((end = strstr(ap->metaBuf, "</item>")) != NULL) {
+            *end = 0;
+            char *item = strstr(ap->metaBuf, "<item>");
+            if (item != NULL) {
+                char *next;
+                while ((next = strstr(item + 6, "<item>")) != NULL) item = next;
+                meta_process_item(ap, item);
+            }
+            size_t used = (size_t)(end - ap->metaBuf) + strlen("</item>");
             memmove(ap->metaBuf, ap->metaBuf + used, ap->metaLen - used);
             ap->metaLen -= used;
             ap->metaBuf[ap->metaLen] = 0;
@@ -983,16 +982,44 @@ static void *meta_thread(void *arg) {
 }
 
 /* ------------------------------------------------------ backend ops ------ */
+static bool private_directory(const char *path) {
+    struct stat st;
+    return (mkdir(path, 0700) == 0 || errno == EEXIST) &&
+           lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+           st.st_uid == geteuid() && (st.st_mode & 0077) == 0;
+}
+
+bool receiver_airplay2_prepare(const char *app, char *exe, size_t exeSize,
+                               char *root, size_t rootSize) {
+    char *resolved = realpath(exe, NULL);
+    if (resolved == NULL) return false;
+    int len = snprintf(exe, exeSize, "%s", resolved);
+    free(resolved);
+    if (len < 0 || (size_t)len >= exeSize) return false;
+
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg) {
+        struct stat st;
+        if (*xdg != '/' || stat(xdg, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            st.st_uid != geteuid() || (st.st_mode & 0077) != 0) return false;
+        len = snprintf(root, rootSize, "%s/airconnect", xdg);
+    } else {
+        len = snprintf(root, rootSize, "/tmp/airconnect-%lu", (unsigned long)geteuid());
+    }
+    if (len < 0 || (size_t)len >= rootSize || !private_directory(root)) return false;
+    size_t used = (size_t)len;
+    len = snprintf(root + used, rootSize - used, "/%s", app);
+    return len >= 0 && (size_t)len < rootSize - used && private_directory(root);
+}
+
 static bool ap2_create(receiver_t *receiver, const receiver_config_t *config) {
     struct ap2 *ap = calloc(1, sizeof(*ap));
     if (ap == NULL) return false;
 
     ap->rx = receiver;
-    ap->listenFd = ap->connFd = ap->metaFd = ap->errFd = -1;
+    ap->dirFd = ap->listenFd = ap->connFd = ap->metaFd = ap->errFd = -1;
     ap->pid = -1;
     ap->sm = SM_IDLE;
-    pthread_mutex_init(&ap->smMutex, NULL);
-    pthread_mutex_init(&ap->childMutex, NULL);
 
     const char *exe = receiver_executable(receiver);
     if (exe == NULL || exe[0] != '/') {
@@ -1025,14 +1052,7 @@ static bool ap2_create(receiver_t *receiver, const receiver_config_t *config) {
         return false;
     }
     snprintf(ap->dir, sizeof(ap->dir), "%s/%s", root, ap->idHex);
-    if (mkdir(ap->dir, 0700) != 0 && errno != EEXIST) {
-        free(ap);
-        return false;
-    }
-    /* a pre-created dir at this predictable path must be ours (N6) */
-    struct stat st;
-    if (stat(ap->dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
-        st.st_uid != getuid() || (st.st_mode & 0077) != 0) {
+    if (!private_directory(ap->dir)) {
         LOG_ERROR("[%p]: runtime directory %s is not private (uid/mode);"
                   " refusing to use it", ap, ap->dir);
         free(ap);
@@ -1060,14 +1080,28 @@ static bool ap2_create(receiver_t *receiver, const receiver_config_t *config) {
             return false;
         }
     }
+    if (pthread_mutex_init(&ap->smMutex, NULL) != 0) goto fail;
+    if (pthread_mutex_init(&ap->childMutex, NULL) != 0) {
+        pthread_mutex_destroy(&ap->smMutex);
+        goto fail;
+    }
     receiver_set_backend_state(receiver, ap);
     return true;
+fail:
+    free(ap->metaBuf);
+    free(ap);
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
 static bool version_check(struct ap2 *ap) {
     int fds[2];
     if (pipe(fds) != 0) return false;
+    if (fcntl(fds[0], F_SETFL, O_NONBLOCK) == -1) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
 
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
@@ -1094,7 +1128,7 @@ static bool version_check(struct ap2 *ap) {
     clock_gettime(CLOCK_MONOTONIC, &start);
     int status = 0;
     bool reaped = false;
-    (void) fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    bool eof = false;
     while (!elapsed_ms(&start, STARTUP_TIMEOUT_MS)) {
         char scratch[256];
         for (;;) {   /* drain even after the capture buffer fills: a
@@ -1110,13 +1144,12 @@ static bool version_check(struct ap2 *ap) {
                 }
                 continue;
             }
+            if (n == 0) eof = true;
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
             break;   /* EOF or error: nothing more will come */
         }
-        if (waitpid(pid, &status, WNOHANG) == pid) {
-            reaped = true;
-            break;
-        }
+        if (!reaped && waitpid(pid, &status, WNOHANG) == pid) reaped = true;
+        if (reaped && eof) break;
         sleep_ms(20);
     }
     close(fds[0]);
@@ -1131,8 +1164,7 @@ static bool version_check(struct ap2 *ap) {
 }
 
 /*----------------------------------------------------------------------------*/
-static bool ap2_start(receiver_t *receiver) {
-    struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
+static bool start_child_threads(receiver_t *receiver, struct ap2 *ap) {
 
     if (!version_check(ap)) return false;
 
@@ -1236,6 +1268,24 @@ static bool ap2_start(receiver_t *receiver) {
 }
 
 /*----------------------------------------------------------------------------*/
+static bool ap2_start(receiver_t *receiver) {
+    struct ap2 *ap = receiver_backend_state(receiver);
+    ap->dirFd = open(ap->dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (ap->dirFd < 0) return false;
+    if (flock(ap->dirFd, LOCK_EX | LOCK_NB) == 0) {
+        if (start_child_threads(receiver, ap)) return true;
+        unlink(ap->sockPath);
+        unlink(ap->metaPath);
+        if (ap->errFd >= 0) { close(ap->errFd); ap->errFd = -1; }
+    } else {
+        LOG_ERROR("[%p]: cannot claim AirPlay 2 identity %s: %s",
+                  ap, ap->idHex, strerror(errno));
+    }
+    close(ap->dirFd);
+    ap->dirFd = -1;
+    return false;
+}
+
 static void ap2_stop(receiver_t *receiver) {
     struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
 
@@ -1261,11 +1311,14 @@ static void ap2_stop(receiver_t *receiver) {
     if (ap->errFd >= 0) { close(ap->errFd); ap->errFd = -1; }
     unlink(ap->sockPath);
     unlink(ap->metaPath);
+    close(ap->dirFd);
+    ap->dirFd = -1;
 }
 
 /*----------------------------------------------------------------------------*/
 static void ap2_set_name(receiver_t *receiver, const char *name) {
     struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
+    if (ap->dirFd < 0) return;
     if (!write_config(ap, name, ap->servicePort != 0
                           ? ap->servicePort
                           : receiver_airplay2_port(receiver))) {
@@ -1311,6 +1364,8 @@ static bool ap2_notify(receiver_t *receiver, receiver_event_kind_t kind) {
 static void ap2_destroy(receiver_t *receiver) {
     struct ap2 *ap = (struct ap2 *) receiver_backend_state(receiver);
     if (ap == NULL) return;
+    pthread_mutex_destroy(&ap->childMutex);
+    pthread_mutex_destroy(&ap->smMutex);
     free(ap->metaBuf);
     free(ap);
     receiver_set_backend_state(receiver, NULL);

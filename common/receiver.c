@@ -267,15 +267,16 @@ void receiver_destroy(receiver_t *receiver) {
 /*----------------------------------------------------------------------------*/
 void receiver_update_name(receiver_t *receiver, const char *name) {
     struct receiver *rx = receiver;
-    char *copy = name != NULL ? strdup(name) : NULL;
-    if (rx == NULL || copy == NULL) return;
+    if (rx == NULL || name == NULL) return;
+    char *copy = strdup(name);
+    if (copy == NULL) return;
 
     pthread_mutex_lock(&rx->stateMutex);
     free(rx->name);
     rx->name = copy;
     pthread_mutex_unlock(&rx->stateMutex);
 
-    if (rx->ops->set_name != NULL) rx->ops->set_name(rx, copy);
+    if (rx->ops->set_name != NULL) rx->ops->set_name(rx, name);
 }
 
 /*----------------------------------------------------------------------------*/

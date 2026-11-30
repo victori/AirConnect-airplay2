@@ -41,7 +41,7 @@ CORE              = $(BASE)/bin/airupnp-$(HOST)
 ENABLE_AIRPLAY2  ?= 1
 # feature-off objects live in a separate directory: a disabled build must
 # never reuse objects compiled with -DRECEIVER_AIRPLAY2_ENABLED
-BUILDDIR          = $(dir $(CORE))$(HOST)/$(PLATFORM)$(if $(filter 1,$(ENABLE_AIRPLAY2)),,-noap2)
+BUILDDIR          = $(dir $(CORE))$(HOST)/airupnp/$(PLATFORM)$(if $(filter 1,$(ENABLE_AIRPLAY2)),,-noap2)
 EXECUTABLE        = $(CORE)-$(PLATFORM)
 EXECUTABLE_STATIC = $(EXECUTABLE)-static
 
@@ -123,10 +123,10 @@ ifeq ($(HOST),macos)
 	lipo -create -output $(CORE)-static $(CORE)-*-static
 endif
 
-$(OBJECTS) $(OBJECTS_STATIC): $(DEPS)
+$(OBJECTS) $(OBJECTS_STATIC): $(DEPS) | directory
 
 FORCE:
-.PHONY: FORCE
+.PHONY: FORCE directory
 
 directory:
 	@mkdir -p $(BUILDDIR)

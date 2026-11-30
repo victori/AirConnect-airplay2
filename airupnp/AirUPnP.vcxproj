@@ -25,6 +25,9 @@
     <ClCompile Include="..\common\crosstools\src\cross_thread.c" />
     <ClCompile Include="..\common\crosstools\src\cross_util.c" />
     <ClCompile Include="..\common\crosstools\src\platform.c" />
+    <ClCompile Include="..\common\receiver.c" />
+    <ClCompile Include="..\common\receiver_classic.c" />
+    <ClCompile Include="..\common\receiver_airplay2_util.c" />
     <ClCompile Include="src\airupnp.c" />
     <ClCompile Include="src\avt_util.c" />
     <ClCompile Include="src\config_upnp.c" />
@@ -73,7 +76,7 @@
       <WarningLevel>Level3</WarningLevel>
       <DisableSpecificWarnings>4129;4018;4244;4101;4267;4102;4068;4142</DisableSpecificWarnings>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>UPNP_STATIC_LIB;_CRT_NONSTDC_NO_DEPRECATE;_CRT_SECURE_NO_WARNINGS;_WINSOCK_DEPRECATED_NO_WARNINGS;WIN32;_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>RECEIVER_CLASSIC_ENABLED;UPNP_STATIC_LIB;_CRT_NONSTDC_NO_DEPRECATE;_CRT_SECURE_NO_WARNINGS;_WINSOCK_DEPRECATED_NO_WARNINGS;WIN32;_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <AdditionalIncludeDirectories>$(BaseCommon);$(BaseCommon)\libraop\targets\include;$(BaseCommon)\crosstools\src;$(BaseCommon)\libopenssl\targets\win32\$(PlatformTarget)\include;$(BaseCommon)\libpupnp\targets\win32\$(PlatformTarget)\include\addons;$(BaseCommon)\libpupnp\targets\win32\$(PlatformTarget)\include\upnp;$(BaseCommon)\libpupnp\targets\win32\$(PlatformTarget)\include\ixml;$(BaseCommon)\libmdns\targets\include\mdnssvc;$(BaseCommon)\libmdns\targets\include\mdnssd;$(BaseCommon)\libpthreads4w\targets\win32\$(PlatformTarget)\include;$(BaseDir)\tools;$(BaseCommon)\dmap-parser\;$(BaseCommon)\libcodecs\targets\include\flac;$(BaseCommon)\libcodecs\targets\include\shine;$(BaseCommon)\libcodecs\targets\include\addons;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp20</LanguageStandard>

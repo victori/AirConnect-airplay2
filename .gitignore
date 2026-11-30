@@ -107,6 +107,7 @@ _backup/
 *.pdb
 *.user
 tests/
+!/tests/
 bin/bcc/
 bin/msvc
 .vs/

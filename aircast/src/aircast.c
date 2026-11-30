@@ -190,16 +190,6 @@ static bool parseReceiverKind(const char *value, receiver_kind_t *kind) {
 }
 
 /*----------------------------------------------------------------------------*/
-static void makeDirs(char *path) {
-	for (char *p = path + 1; *p; p++) {
-		if (*p != '/') continue;
-		*p = '\0';
-		mkdir(path, 0700);
-		*p = '/';
-	}
-	mkdir(path, 0700);
-}
-
 /*----------------------------------------------------------------------------*/
 static void receiver_cb(void *owner, const receiver_event_t *ev) {
 	struct sMR *Device = (struct sMR*) owner;
@@ -823,32 +813,15 @@ static bool Start(bool cold) {
 	if (glHost.s_addr == INADDR_NONE) return false;
 
 	if (cold) {
-		// resolve the AirPlay 2 receiver executable once to an absolute path
-		if (*glAirplay2Executable) {
-			char abs[4*STR_LEN];
-			if (realpath(glAirplay2Executable, abs) == NULL) {
-				LOG_ERROR("Cannot resolve airplay2_executable (%s)", glAirplay2Executable);
-				*glAirplay2Executable = '\0';
-			} else {
-				snprintf(glAirplay2Executable, sizeof(glAirplay2Executable), "%s", abs);
-			}
-		}
-
-		// private per-user runtime root for receiver FIFOs and IPC sockets
-		{
-			const char *xdg = getenv("XDG_RUNTIME_DIR");
-			snprintf(glRuntimeRoot, sizeof(glRuntimeRoot), "%s/airconnect/aircast",
-					 (xdg != NULL && *xdg) ? xdg : "/tmp");
-			makeDirs(glRuntimeRoot);
-			// the root holds per-device IPC sockets and FIFOs: a foreign
-			// pre-created dir is a local attack surface; chmod fails
-			// unless we own it
-			if (chmod(glRuntimeRoot, 0700) != 0) {
-				LOG_ERROR("Runtime root %s is not private (%s); AirPlay 2 receivers disabled",
-						  glRuntimeRoot, strerror(errno));
-				*glAirplay2Executable = '\0';
-			}
-		}
+#ifdef RECEIVER_AIRPLAY2_ENABLED
+        if (*glAirplay2Executable &&
+            !receiver_airplay2_prepare("aircast", glAirplay2Executable,
+                                      sizeof(glAirplay2Executable), glRuntimeRoot,
+                                      sizeof(glRuntimeRoot))) {
+            LOG_ERROR("Cannot prepare AirPlay 2 runtime for %s", glAirplay2Executable);
+            *glAirplay2Executable = '\0';
+        }
+#endif
 
 		// manually load openSSL symbols to accept multiple versions
 		if (!cross_ssl_load()) {

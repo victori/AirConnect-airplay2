@@ -12,7 +12,9 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 
 #include "raop_server.h"
 #include "receiver_int.h"
@@ -29,6 +31,7 @@ static void classic_cb(void *owner, raopsr_event_t event, ...) {
     receiver_t *receiver = (receiver_t *) owner;
     struct classic_state *st = (struct classic_state *) receiver_backend_state(receiver);
     receiver_event_t ev;
+    char url[128];
     va_list args;
 
     memset(&ev, 0, sizeof(ev));
@@ -40,7 +43,6 @@ static void classic_cb(void *owner, raopsr_event_t event, ...) {
         break;
     case RAOP_PLAY: {
         uint32_t port = va_arg(args, uint32_t);
-        char url[128];
         snprintf(url, sizeof(url), "http://%s:%u/stream-%u.%s",
                  inet_ntoa(receiver_host(receiver)), port,
                  st->streamCount++, st->codecExt);
@@ -99,6 +101,11 @@ static bool classic_create(receiver_t *receiver,
 }
 
 /*----------------------------------------------------------------------------*/
+static void classic_http_cb(void *owner, struct key_data_s *headers, struct key_data_s *response) {
+    receiver_t *receiver = owner;
+    receiver_http_callback(receiver)(receiver_owner(receiver), headers, response);
+}
+
 static bool classic_start(receiver_t *receiver) {
     struct classic_state *st =
         (struct classic_state *) receiver_backend_state(receiver);
@@ -117,7 +124,7 @@ static bool classic_start(receiver_t *receiver) {
                             receiver_flush_enabled(receiver),
                             (char *) receiver_latency(receiver),
                             receiver, classic_cb,
-                            receiver_http_callback(receiver),
+                            receiver_http_callback(receiver) ? classic_http_cb : NULL,
                             receiver_port_base(receiver),
                             receiver_port_range(receiver),
                             receiver_http_length(receiver));

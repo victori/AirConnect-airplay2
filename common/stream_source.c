@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,11 +35,13 @@
  * bytes and prepends a 44-byte header, so one encoder_encode() call must
  * not exceed 4096 frames (ASan-verified against the pinned source). */
 #define STREAM_MAX_FRAMES 4096
+#define AAC_BLOCK_FRAMES 512
 
 struct stream_source {
     char url[192];
     char path[96];
     char codecExt[32];
+    size_t blockFrames;
     int httpLength;
     uint64_t generation;
     struct in_addr host;
@@ -60,6 +63,7 @@ struct stream_source {
     uint64_t writtenFrames;   /* PCM frames accepted (mutex-protected) */
 
     /* pending GET handed from the accept thread to the serve thread */
+    int requestSock;               /* socket being parsed by the accept thread */
     int pendingSock;
     key_data_t *pendingHeaders;   /* malloc'd key_data_t[64] */
     bool servePending;
@@ -111,7 +115,6 @@ static void cond_timedwait_ms(pthread_cond_t *cond, pthread_mutex_t *mutex,
 /*----------------------------------------------------------------------------*/
 static bool enqueue(struct stream_source *src, const uint8_t *data,
                     size_t bytes) {
-    unsigned long deadline_left = WRITE_TIMEOUT_MS;
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
 
@@ -125,10 +128,9 @@ static bool enqueue(struct stream_source *src, const uint8_t *data,
         if (src->count == QUEUE_MAX_BYTES) {
             cond_timedwait_ms(&src->notFull, &src->mutex, 50);
             clock_gettime(CLOCK_MONOTONIC, &now);
-            unsigned long used =
-                (unsigned long) ((now.tv_sec - start.tv_sec) * 1000UL +
-                                 (now.tv_nsec - start.tv_nsec) / 1000000UL);
-            if (used >= deadline_left) {
+            int64_t used = (int64_t)(now.tv_sec - start.tv_sec) * 1000 +
+                           (now.tv_nsec - start.tv_nsec) / 1000000;
+            if (used >= WRITE_TIMEOUT_MS) {
                 src->sessionOver = true;
                 pthread_cond_broadcast(&src->notEmpty);
                 pthread_mutex_unlock(&src->mutex);
@@ -219,11 +221,10 @@ static void respond(int sock, const char *status, key_data_t *resp) {
  * the stream; hand the single GET to the serve thread                        */
 /*----------------------------------------------------------------------------*/
 static void handle_request(struct stream_source *src, int sock) {
-    char method[16] = "", resource[128] = "", proto[16] = "";
+    char method[16], resource[128], proto[16];
     key_data_t *headers = calloc(64, sizeof(key_data_t));
     key_data_list_t headerList = { 63, headers };
-    char *body = NULL;
-    int blen = 0;
+    char *request = NULL;
     struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #ifdef SO_NOSIGPIPE
@@ -232,14 +233,14 @@ static void handle_request(struct stream_source *src, int sock) {
 #endif
 
     if (headers == NULL ||
-        !http_parse(sock, method, resource, proto, &headerList,
-                    &body, &blen)) {
-        NFREE(body);
+        !http_parse_simple(sock, &request, &headerList, NULL, NULL, 0) ||
+        request == NULL || sscanf(request, "%15s %127s %15s", method, resource, proto) != 3) {
+        free(request);
+        kd_free(headers);
         free(headers);
-        close(sock);
-        return;
+        goto close_request;
     }
-    NFREE(body);
+    free(request);
 
     key_data_t resp[16] = { { NULL, NULL } };
     kd_add(resp, "Server", "AirConnect");
@@ -265,6 +266,7 @@ static void handle_request(struct stream_source *src, int sock) {
         respond(sock, "HTTP/1.1 409 Conflict", resp);
         goto handled;
     }
+    src->requestSock = -1;
     src->servedGet = true;
     src->pendingSock = sock;
     src->pendingHeaders = headers; /* ownership moves to serve thread */
@@ -277,7 +279,12 @@ static void handle_request(struct stream_source *src, int sock) {
 handled:
     kd_free(resp);
     kd_free(headers);
+    free(headers);
+close_request:
+    pthread_mutex_lock(&src->mutex);
+    src->requestSock = -1;
     close(sock);
+    pthread_mutex_unlock(&src->mutex);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -285,27 +292,27 @@ static void *accept_thread(void *arg) {
     struct stream_source *src = (struct stream_source *) arg;
 
     for (;;) {
-        fd_set rfds;
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
-        FD_ZERO(&rfds);
-        FD_SET(src->listener, &rfds);
-
+        struct pollfd pfd = { .fd = src->listener, .events = POLLIN };
         pthread_mutex_lock(&src->mutex);
         bool closing = src->closing;
         pthread_mutex_unlock(&src->mutex);
         if (closing) break;
 
-        int ready = select(src->listener + 1, &rfds, NULL, NULL, &tv);
-        if (ready > 0) {
+        if (poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
             int sock = accept(src->listener, NULL, NULL);
-    if (sock >= 0) (void) fcntl(sock, F_SETFD, FD_CLOEXEC);
-    /* host sysctl defaults can allow multi-MB send buffers; the bounded
-     * memory contract is queue + this cap, not whatever wmem_max says */
-    int sndbuf = 262144;
-    if (sock >= 0)
-        (void) setsockopt(sock, SOL_SOCKET, SO_SNDBUF,
-                          &sndbuf, sizeof(sndbuf));
-            if (sock >= 0) handle_request(src, sock);
+            if (sock < 0) continue;
+            pthread_mutex_lock(&src->mutex);
+            if (src->closing) {
+                pthread_mutex_unlock(&src->mutex);
+                close(sock);
+                break;
+            }
+            src->requestSock = sock;
+            pthread_mutex_unlock(&src->mutex);
+            (void) fcntl(sock, F_SETFD, FD_CLOEXEC);
+            int sndbuf = 262144;
+            (void) setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+            handle_request(src, sock);
         }
     }
     return NULL;
@@ -371,6 +378,7 @@ static void *serve_thread(void *arg) {
         NFREE(out);
         kd_free(resp);
         kd_free(headers);
+        free(headers);
 
         uint8_t buf[SEND_CHUNK_BYTES];
         for (;;) {
@@ -387,12 +395,12 @@ static void *serve_thread(void *arg) {
         if (src->httpLength == -3) {
             send_all(src, sock, (const uint8_t *) "0\r\n\r\n", 5);
         }
-        close(sock);
 
         /* the session is over: a retry needs a new generation and URL */
         pthread_mutex_lock(&src->mutex);
         src->sessionOver = true;
         src->activeSock = -1;
+        close(sock);
         pthread_cond_broadcast(&src->notFull);
         pthread_mutex_unlock(&src->mutex);
     }
@@ -401,7 +409,8 @@ static void *serve_thread(void *arg) {
     pthread_mutex_lock(&src->mutex);
     if (src->servePending && src->pendingSock >= 0) {
         close(src->pendingSock);
-        if (src->pendingHeaders != NULL) kd_free(src->pendingHeaders);
+        kd_free(src->pendingHeaders);
+        free(src->pendingHeaders);
         src->servePending = false;
     }
     pthread_mutex_unlock(&src->mutex);
@@ -425,12 +434,15 @@ stream_source_t *stream_source_open(struct in_addr host, const char *codec,
         snprintf(src->codecExt, sizeof(src->codecExt), "flac");
     }
 
+    /* FAAC allocates one output packet per encode call. */
+    src->blockFrames = strncasecmp(codec, "aac", 3) == 0 ? AAC_BLOCK_FRAMES : STREAM_MAX_FRAMES;
     src->host = host;
     src->httpLength = http_length;
     src->generation = generation;
     src->httpCb = http_callback;
     src->owner = owner;
     src->listener = -1;
+    src->requestSock = -1;
     src->pendingSock = -1;
     src->activeSock = -1;
     pthread_mutex_init(&src->mutex, NULL);
@@ -470,7 +482,10 @@ stream_source_t *stream_source_open(struct in_addr host, const char *codec,
         goto fail;
     }
     if (pthread_create(&src->acceptThread, NULL, accept_thread, src) != 0) {
-        pthread_cancel(src->serveThread);
+        pthread_mutex_lock(&src->mutex);
+        src->closing = true;
+        pthread_cond_signal(&src->serveWake);
+        pthread_mutex_unlock(&src->mutex);
         pthread_join(src->serveThread, NULL);
         goto fail;
     }
@@ -507,7 +522,7 @@ bool stream_source_write(stream_source_t *source, const int16_t *samples,
 
     /* split into encoder-safe blocks and feed the bounded queue */
     while (frames > 0) {
-        size_t block = frames > STREAM_MAX_FRAMES ? STREAM_MAX_FRAMES
+        size_t block = frames > src->blockFrames ? src->blockFrames
                                                   : frames;
         size_t bytes = 0;
         uint8_t *encoded = encoder_encode(src->encoder, (int16_t *) samples,
@@ -515,8 +530,7 @@ bool stream_source_write(stream_source_t *source, const int16_t *samples,
         samples += block * 2;
         frames -= block;
         if (encoded == NULL) return false;
-        if (bytes == 0) continue; /* codec buffering */
-        if (!enqueue(src, encoded, bytes)) return false;
+        if (bytes && !enqueue(src, encoded, bytes)) return false;
         pthread_mutex_lock(&src->mutex);
         src->writtenFrames += block;
         pthread_mutex_unlock(&src->mutex);
@@ -543,16 +557,12 @@ void stream_source_close(stream_source_t *source) {
     pthread_mutex_lock(&src->mutex);
     src->closing = true;
     src->sessionOver = true;
-    int active = src->activeSock;
-    int pending = src->servePending ? src->pendingSock : -1;
+    if (src->requestSock >= 0) shutdown(src->requestSock, SHUT_RDWR);
+    if (src->activeSock >= 0) shutdown(src->activeSock, SHUT_RDWR);
     pthread_cond_broadcast(&src->notEmpty);
     pthread_cond_broadcast(&src->notFull);
     pthread_cond_broadcast(&src->serveWake);
     pthread_mutex_unlock(&src->mutex);
-
-    /* unblock a send() stuck on a stalled reader */
-    if (active >= 0) shutdown(active, SHUT_RDWR);
-    if (pending >= 0) shutdown(pending, SHUT_RDWR);
 
     if (src->threadsStarted) {
         pthread_join(src->acceptThread, NULL);

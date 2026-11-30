@@ -15,11 +15,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
-#include <netinet/in.h>
+#ifdef _WIN32
+#include <winsock2.h>
 #else
-#include <sys/types.h>
-#include <sys/socket.h>
 #include <netinet/in.h>
 #endif
 

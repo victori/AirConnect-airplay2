@@ -1,0 +1,320 @@
+--- a/audio.c
++++ b/audio.c
+@@ -58,6 +58,7 @@
+ #ifdef CONFIG_PIPE
+ extern audio_output audio_pipe;
+ #endif
++extern audio_output audio_acap;
+ #ifdef CONFIG_STDOUT
+ extern audio_output audio_stdout;
+ #endif
+@@ -87,6 +88,7 @@
+ #ifdef CONFIG_PIPE
+     &audio_pipe,
+ #endif
++    &audio_acap,
+ #ifdef CONFIG_STDOUT
+     &audio_stdout,
+ #endif
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -97,6 +97,8 @@
+ shairport_sync_SOURCES += audio_pipe.c
+ endif
+ 
++shairport_sync_SOURCES += audio_acap.c
++
+ if USE_DUMMY
+ shairport_sync_SOURCES += audio_dummy.c
+ endif
+--- a/shairport.c
++++ b/shairport.c
+@@ -145,7 +145,7 @@
+ void print_version(void) {
+   char *version_string = get_version_string();
+   if (version_string) {
+-    printf("%s\n", version_string);
++    printf("%s-ACAP1\n", version_string);
+     free(version_string);
+   } else {
+     debug(1, "Can't print version string!");
+--- a/audio_acap.c
++++ b/audio_acap.c
+@@ -0,0 +1,277 @@
++/*
++ * ACAP output driver -- framed PCM + lifecycle records over a unix socket,
++ * for the AirConnect airplay2 receiver bridge.
++ *
++ * Record layout (all little-endian, 80-byte header):
++ *   0  4  magic "ACAP"   4  2 version (1)      6  2 kind
++ *   8  4 payload bytes  12  4 frames          16  8 child id
++ *  24  8 generation     32  8 frame index     40  8 presentation time (ns)
++ *  48  8 clock epoch    56  4 rate            60  2 channels
++ *  62  2 format         64  4 flags           68  4 reserved (0)
++ *  72  8 uncertainty (ns)
++ *
++ * Kinds: BEGIN 1, PCM 2, FLUSH 3, END 4, FORMAT 5, PAUSE 6, RESUME 7.
++ * FORMAT precedes BEGIN; BEGIN precedes PCM. FLUSH uses the next generation
++ * and resets the frame index; END closes the current generation.
++ */
++
++#include "audio.h"
++#include "common.h"
++
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++#define ACAP_MAGIC "ACAP"
++#define ACAP_HDR 80
++#define ACAP_MAX_PAYLOAD 65536
++#define ACAP_VERSION 1
++
++#define ACAP_BEGIN 1
++#define ACAP_PCM 2
++#define ACAP_FLUSH 3
++#define ACAP_END 4
++#define ACAP_FORMAT 5
++
++#define ACAP_FORMAT_S16LE 1
++
++static int fd = -1;
++static char *sockpath = NULL;
++static uint32_t out_rate = 44100;
++static uint16_t out_channels = 2;
++static uint64_t child_id = 0;
++static uint64_t generation = 0; /* BEGIN on start uses ++generation */
++static int64_t frame_index = 0;
++
++/* Shairport timing (playtime) is CLOCK_MONOTONIC_RAW on Linux; the bridge
++ * maps presentation times against CLOCK_MONOTONIC. Convert at the source;
++ * the offset is resampled periodically because MONOTONIC is frequency
++ * disciplined while RAW is not. */
++static int64_t clock_offset_ns = 0; /* MONOTONIC - MONOTONIC_RAW */
++static uint64_t offset_records = 0;
++
++static int64_t clock_gettime_ns(clockid_t id) {
++  struct timespec ts;
++  clock_gettime(id, &ts);
++  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++static void refresh_clock_offset(void) {
++  clock_offset_ns = clock_gettime_ns(CLOCK_MONOTONIC) -
++                    clock_gettime_ns(CLOCK_MONOTONIC_RAW);
++}
++
++static void wr16(uint8_t *p, uint16_t v) {
++  p[0] = (uint8_t)v;
++  p[1] = (uint8_t)(v >> 8);
++}
++static void wr32(uint8_t *p, uint32_t v) {
++  wr16(p, (uint16_t)v);
++  wr16(p + 2, (uint16_t)(v >> 16));
++}
++static void wr64(uint8_t *p, uint64_t v) {
++  wr32(p, (uint32_t)v);
++  wr32(p + 4, (uint32_t)(v >> 32));
++}
++
++static int write_all(const void *buf, size_t count) {
++  const uint8_t *p = (const uint8_t *)buf;
++  while (count) {
++    ssize_t n = write(fd, p, count);
++    if (n < 0) {
++      if (errno == EINTR)
++        continue;
++      return -1;
++    }
++    p += n;
++    count -= (size_t)n;
++  }
++  return 0;
++}
++
++static int send_record_timed(uint16_t kind, const uint8_t *payload,
++                             uint32_t payload_bytes, uint32_t frames,
++                             int64_t pres_ns, uint32_t flags) {
++  if (fd < 0)
++    return -1;
++  uint8_t hdr[ACAP_HDR];
++  memset(hdr, 0, sizeof(hdr));
++  memcpy(hdr, ACAP_MAGIC, 4);
++  wr16(hdr + 4, ACAP_VERSION);
++  wr16(hdr + 6, kind);
++  wr32(hdr + 8, payload_bytes);
++  wr32(hdr + 12, frames);
++  wr64(hdr + 16, child_id);
++  wr64(hdr + 24, generation);
++  wr64(hdr + 32, (uint64_t)frame_index);
++  wr64(hdr + 40, (uint64_t)pres_ns); /* bridge CLOCK_MONOTONIC when timed */
++  /* epoch 0: the bridge derives epochs from mapping discontinuities */
++  wr32(hdr + 56, out_rate);
++  wr16(hdr + 60, out_channels);
++  wr16(hdr + 62, ACAP_FORMAT_S16LE);
++  wr32(hdr + 64, flags);
++
++  if (write_all(hdr, ACAP_HDR) != 0)
++    goto fail;
++  if (payload_bytes && write_all(payload, payload_bytes) != 0)
++    goto fail;
++  return 0;
++fail:
++  debug(1, "acap: write error on \"%s\": %s", sockpath, strerror(errno));
++  close(fd);
++  fd = -1;
++  return -1;
++}
++
++static int send_record(uint16_t kind, const uint8_t *payload,
++                       uint32_t payload_bytes, uint32_t frames) {
++  return send_record_timed(kind, payload, payload_bytes, frames, 0, 0);
++}
++
++static void start(__attribute__((unused)) int sample_rate,
++                  __attribute__((unused)) int sample_format) {
++  generation++;
++  frame_index = 0;
++  if (send_record(ACAP_FORMAT, NULL, 0, 0) == 0)
++    send_record(ACAP_BEGIN, NULL, 0, 0);
++}
++
++static int play(void *buf, int samples, int sample_type,
++                __attribute__((unused)) uint32_t timestamp,
++                uint64_t playtime) {
++  /* samples are interleaved S16_LE frames of out_channels channels;
++   * only timed blocks carry a schedule -- untimed silence (lead-in,
++   * resync fill) must never get a fabricated presentation time */
++  const uint8_t *p = (const uint8_t *)buf;
++  if (samples <= 0) return 0;
++  uint32_t remaining = (uint32_t)samples;
++  while (remaining) {
++    uint32_t chunk = remaining > ACAP_MAX_PAYLOAD / (out_channels * 2u)
++                         ? ACAP_MAX_PAYLOAD / (out_channels * 2u)
++                         : remaining;
++    uint32_t bytes = chunk * out_channels * 2u;
++    int rc;
++    if (sample_type == play_samples_are_timed) {
++      if ((offset_records++ & 127) == 0)
++        refresh_clock_offset();
++      uint64_t offset_frames = (uint32_t)samples - remaining;
++      int64_t pres = (int64_t)playtime + clock_offset_ns +
++                     (int64_t)(offset_frames * 1000000000ULL / out_rate);
++      rc = send_record_timed(ACAP_PCM, p, bytes, chunk, pres, 1);
++    } else {
++      rc = send_record(ACAP_PCM, p, bytes, chunk);
++    }
++    if (rc != 0)
++      return -1;
++    p += bytes;
++    frame_index += chunk;
++    remaining -= chunk;
++  }
++  return 0;
++}
++
++static void flush(void) {
++  generation++;
++  frame_index = 0;
++  send_record(ACAP_FLUSH, NULL, 0, 0);
++}
++
++static void stop(void) { send_record(ACAP_END, NULL, 0, 0); }
++
++static int is_running(void) { return fd >= 0 ? 0 : -1; }
++
++static int init(int argc, char **argv) {
++  config.audio_backend_buffer_desired_length = 1.0;
++  config.audio_backend_latency_offset = 0;
++
++  // do the "general" audio options. Note, these options are in the "general" stanza!
++  parse_general_audio_options();
++
++  if (argc > 1)
++    die("too many command-line arguments to acap");
++
++  if (config.cfg != NULL) {
++    const char *str;
++    int value;
++    if (config_lookup_string(config.cfg, "acap.socket", &str))
++      sockpath = (char *)str;
++    if (config_lookup_int(config.cfg, "acap.output_rate", &value) && value > 0)
++      out_rate = (uint32_t)value;
++    if (config_lookup_int(config.cfg, "acap.output_channels", &value) && value > 0)
++      out_channels = (uint16_t)value;
++    if (config_lookup_string(config.cfg, "acap.output_format", &str) &&
++        strcmp(str, "S16_LE") != 0)
++      die("acap only supports output_format \"S16_LE\", not \"%s\"", str);
++  }
++  if (argc == 1)
++    sockpath = argv[0]; // command line argument has priority
++
++  if (sockpath == NULL)
++    die("acap backend requires acap.socket (the AirConnect receiver IPC socket)");
++  if (out_rate != 44100 || out_channels != 2)
++    die("acap backend requires 44100 Hz stereo (phase 1), got %u Hz / %u channels", out_rate,
++        out_channels);
++
++  struct sockaddr_un addr;
++  memset(&addr, 0, sizeof(addr));
++  addr.sun_family = AF_UNIX;
++  if (strlen(sockpath) >= sizeof(addr.sun_path))
++    die("acap socket path too long: \"%s\"", sockpath);
++  strncpy(addr.sun_path, sockpath, sizeof(addr.sun_path) - 1);
++
++  // the AirConnect adapter creates the listening socket before spawning this
++  // process; a short retry window covers slow socket setup
++  int retries = 20;
++  while (1) {
++    fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0)
++      die("acap: cannot create socket: %s", strerror(errno));
++    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
++      break;
++    close(fd);
++    fd = -1;
++    if (--retries <= 0)
++      die("acap: cannot connect to \"%s\": %s", sockpath, strerror(errno));
++    usleep(250000);
++  }
++
++  child_id = ((uint64_t)getpid() << 32) | (uint32_t)time(NULL);
++  refresh_clock_offset();
++
++  debug(1, "acap: connected to \"%s\", child id 0x%llx", sockpath, (unsigned long long)child_id);
++  return 0;
++}
++
++static void deinit(void) {
++  if (fd >= 0) {
++    close(fd);
++    fd = -1;
++  }
++}
++
++static void help(void) {
++  printf("    Provide the receiver IPC socket path, e.g. --acap /tmp/receiver.sock.\n");
++}
++
++audio_output audio_acap = {.name = "acap",
++                           .help = &help,
++                           .init = &init,
++                           .deinit = &deinit,
++                           .prepare_to_play = NULL,
++                           .prepare = NULL,
++                           .start = &start,
++                           .play = &play,
++                           .stop = &stop,
++                           .is_running = &is_running,
++                           .flush = &flush,
++                           .delay = NULL,
++                           .stats = NULL,
++                           .volume = NULL,
++                           .parameters = NULL,
++                           .mute = NULL};

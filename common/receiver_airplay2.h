@@ -10,10 +10,14 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+bool receiver_airplay2_prepare(const char *app, char *exe, size_t exeSize,
+                               char *root, size_t rootSize);
 
 /* Normalize the sender's AirPlay dB field to a slider position in 0..1.
  * The mute value -144 and anything at or below -30 dB map to 0; 0 dB maps
