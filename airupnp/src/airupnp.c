@@ -439,6 +439,13 @@ static receiver_t *createReceiver(struct sMR *Device, bool *updated) {
 		return NULL;
 	}
 
+	// the AirPlay 2 receiver relies on flush to keep the child's stream
+	// generation aligned with the player's; --noflush is unsupported there
+	if (ok && rconf.kind == RECEIVER_AIRPLAY2 && !Device->Config.Flush) {
+		LOG_ERROR("[%p]: device (%s) has flush disabled; receiver airplay2 requires flush enabled", Device, Device->Config.Name);
+		return NULL;
+	}
+
 	rconf.host = glHost;
 	rconf.mdns = glmDNSServer;
 	rconf.name = Device->Config.Name;
@@ -805,8 +812,13 @@ static void *UpdateThread(void *args) {
 						if (Device->Leaving || UpnpDownloadXmlDoc(Device->DescDocURL, &DescDoc) != UPNP_E_SUCCESS) {
 							pthread_mutex_lock(&Device->Mutex);
 							LOG_INFO("[%p]: removing unresponsive player (%s)", Device, Device->Config.Name);
-							receiver_destroy(Device->Rx);
+							receiver_t *doomed = Device->Rx;
 							Device->Rx = NULL;
+							pthread_mutex_unlock(&Device->Mutex);
+							// joins the receiver workers: must run without
+							// the device lock, its callbacks take it
+							receiver_destroy(doomed);
+							pthread_mutex_lock(&Device->Mutex);
 							// device's mutex returns unlocked
 							DelMRDevice(Device);
 						} else {
@@ -891,9 +903,10 @@ static void *UpdateThread(void *args) {
 							pthread_mutex_lock(&Device->Mutex);
 							LOG_INFO("[%p]: Sonos %s is now slave", Device, Device->Config.Name);
 							Device->Master = Master;
-							receiver_destroy(Device->Rx);
+							receiver_t *doomed = Device->Rx;
 							Device->Rx = NULL;
 							pthread_mutex_unlock(&Device->Mutex);
+							receiver_destroy(doomed);   // joins workers; lock-free
 						}
 
 						NFREE(friendlyName);

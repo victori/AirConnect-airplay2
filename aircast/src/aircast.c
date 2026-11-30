@@ -422,6 +422,8 @@ static struct sMR *SearchUDN(char *UDN) {
 /*----------------------------------------------------------------------------*/
 static void UpdateDevices() {
 	pthread_mutex_lock(&glMainMutex);
+	receiver_t *doomed[MAX_RENDERERS];
+	int ndoomed = 0;
 
 	for (int i = 0; i < glMaxDevices; i++) {
 		struct sMR *Device = glMRDevices + i;
@@ -429,8 +431,13 @@ static void UpdateDevices() {
 			struct in_addr addr = CastGetAddr(glMRDevices[i].CastCtx);
 			if (!ping_host(addr, 100)) {
 				LOG_INFO("[%p]: removing renderer (%s)", Device, Device->Config.Name);
-				receiver_destroy(Device->Rx);
-				Device->Rx = NULL;
+				if (ndoomed < (int)(sizeof(doomed) / sizeof(doomed[0]))) {
+					doomed[ndoomed++] = Device->Rx;
+					Device->Rx = NULL;
+				} else {
+					receiver_destroy(Device->Rx);   // overflow: last resort
+					Device->Rx = NULL;
+				}
 				RemoveCastDevice(Device);
 			} else {
 				LOG_DEBUG("[%p]: (%s) mute to mDNS search, but answers ping, so keep it", Device, Device->Config.Name);
@@ -439,6 +446,9 @@ static void UpdateDevices() {
 	}
 
 	pthread_mutex_unlock(&glMainMutex);
+
+	// joins the receiver workers: run without the discovery lock held
+	for (int i = 0; i < ndoomed; i++) receiver_destroy(doomed[i]);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -583,6 +593,13 @@ static bool mDNSsearchCallback(mdnssd_service_t *slist, void *cookie, bool *stop
 
 			if (ok && rconf.kind == RECEIVER_AIRPLAY2 && !*glAirplay2Executable) {
 				LOG_ERROR("[%p]: device (%s) requires <airplay2_executable> to be set", Device, Device->Config.Name);
+				ok = false;
+			}
+
+			// the AirPlay 2 receiver relies on flush to keep the child's
+			// stream generation aligned with the player's
+			if (rconf.kind == RECEIVER_AIRPLAY2 && !Device->Config.Flush) {
+				LOG_ERROR("[%p]: device (%s) has flush disabled; receiver airplay2 requires flush enabled", Device, Device->Config.Name);
 				ok = false;
 			}
 

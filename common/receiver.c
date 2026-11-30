@@ -383,8 +383,9 @@ bool receiver_emit(receiver_t *receiver, const receiver_event_t *event) {
         if (rx->state == RX_ST_IDLE) forward = false;
         break;
     case RX_ERROR:
-        /* the adapter emits its own stop for an active session; state is
-         * left to it */
+        /* terminal, forwarded as-is: the backend must follow with RX_STOP
+         * (see receiver_event_kind_t contract); state and generation are
+         * closed by that STOP */
         break;
     default:
         forward = false;

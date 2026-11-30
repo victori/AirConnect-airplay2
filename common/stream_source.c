@@ -57,7 +57,6 @@ struct stream_source {
     uint8_t queue[QUEUE_MAX_BYTES];
     size_t head, tail, count;
     uint64_t writtenFrames;   /* PCM frames accepted (mutex-protected) */
-    uint64_t queuedBytes;     /* encoded bytes enqueued minus dequeued */
 
     /* pending GET handed from the accept thread to the serve thread */
     int pendingSock;
@@ -131,7 +130,6 @@ static bool enqueue(struct stream_source *src, const uint8_t *data,
             src->head = (src->head + 1) % QUEUE_MAX_BYTES;
         }
         src->count += n;
-        src->queuedBytes += n;
         off += n;
         pthread_cond_broadcast(&src->notEmpty);
     }
@@ -157,7 +155,7 @@ static size_t dequeue(struct stream_source *src, uint8_t *buf, size_t want) {
         src->tail = (src->tail + 1) % QUEUE_MAX_BYTES;
     }
     src->count -= n;
-    src->queuedBytes -= n;
+
     pthread_cond_broadcast(&src->notFull);
     pthread_mutex_unlock(&src->mutex);
     return n;
@@ -508,7 +506,7 @@ void stream_source_stats(const stream_source_t *source,
     if (src == NULL || out == NULL) return;
     pthread_mutex_lock((pthread_mutex_t *) &src->mutex);
     out->written_frames = src->writtenFrames;
-    out->queued_bytes = src->queuedBytes;
+    out->queued_bytes = src->count;   /* exact: same lock */
     pthread_mutex_unlock((pthread_mutex_t *) &src->mutex);
 }
 

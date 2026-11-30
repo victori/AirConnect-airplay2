@@ -114,7 +114,7 @@ Requirements:
 
 Startup diagnostics: a player configured with `receiver airplay2` but no resolvable `airplay2_executable`, an invalid or duplicated `airplay2_id`, or a receiver that cannot start (missing `nqptp`, port collision) is refused with an error naming the device; the other players keep working in classic mode.
 
-Known phase 1 limitations of `airplay2` mode: in-band ICY metadata injection (used by some UPnP players with `metadata 1`) is not implemented in the new stream endpoint - metadata is still delivered through the player's own control channel; receiver rename takes effect at the next session, not mid-stream.
+Known phase 1 limitations of `airplay2` mode: in-band ICY metadata injection (used by some UPnP players with `metadata 1`) is not implemented in the new stream endpoint - metadata is still delivered through the player's own control channel; receiver rename takes effect at the next session, not mid-stream; sender pause/resume is not supported - the pinned receiver emits no pause records, so a paused sender surfaces as silence until flush/stop. A player configured with `receiver airplay2` and `flush 0` (or `--noflush`) is refused at startup with a diagnostic, since the adapter relies on flush to keep stream generations aligned.
 
 Build control: the AirPlay 2 adapter is compiled with `make ENABLE_AIRPLAY2=1` (it needs Linux and the patched Shairport Sync receiver described in `tests/airplay2/`). The default `ENABLE_AIRPLAY2=0` build contains no receiver-process or IPC code; selecting `receiver airplay2` there logs that the build lacks AirPlay 2 and skips the device. Group synchronization is not offered for any destination yet: it is gated on per-model acoustic measurements (`tests/airplay2/group-timing.md`).
 

@@ -39,6 +39,10 @@ typedef enum {
     RX_STREAM_START, RX_AUDIO, RX_PLAY, RX_PAUSE, RX_FLUSH,
     RX_STOP, RX_VOLUME, RX_METADATA, RX_ERROR
 } receiver_event_kind_t;
+/* Contract: RX_ERROR is terminal and must always be immediately followed
+ * by RX_STOP from the same backend; receiver_emit forwards RX_ERROR without
+ * touching state or generation, so a lone RX_ERROR would leave a stale
+ * session. Backends that emit RX_ERROR are responsible for the STOP. */
 
 typedef struct {
     receiver_event_kind_t kind;
