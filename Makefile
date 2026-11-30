@@ -2,17 +2,23 @@
 # then `make` to build both applications. Per-app Makefiles include
 # config.mk themselves; command-line variables still override.
 
-.PHONY: all aircast airupnp test clean distclean
+.PHONY: all aircast airupnp test clean distclean check
 
-all: aircast airupnp
+all: check aircast airupnp
 
-aircast:
+# runtime guard: BSD make aborts on the per-app Makefiles' GNU functions
+# with unreadable parse errors, so catch it here with an actionable message
+check:
+	@$(MAKE) --version 2>/dev/null | grep -q GNU || \
+	{ echo "GNU make required - on FreeBSD/Solaris run: gmake" >&2; exit 1; }
+
+aircast: check
 	$(MAKE) -C aircast
 
-airupnp:
+airupnp: check
 	$(MAKE) -C airupnp
 
-test:
+test: check
 	$(MAKE) -C tests run
 
 clean:
