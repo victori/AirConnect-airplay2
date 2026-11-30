@@ -8,6 +8,7 @@
  */
 
 #include <stdio.h>
+#include <errno.h>
 #include <string.h>
 #include <math.h>
 #include <locale.h>
@@ -839,6 +840,14 @@ static bool Start(bool cold) {
 			snprintf(glRuntimeRoot, sizeof(glRuntimeRoot), "%s/airconnect/aircast",
 					 (xdg != NULL && *xdg) ? xdg : "/tmp");
 			makeDirs(glRuntimeRoot);
+			// the root holds per-device IPC sockets and FIFOs: a foreign
+			// pre-created dir is a local attack surface; chmod fails
+			// unless we own it
+			if (chmod(glRuntimeRoot, 0700) != 0) {
+				LOG_ERROR("Runtime root %s is not private (%s); AirPlay 2 receivers disabled",
+						  glRuntimeRoot, strerror(errno));
+				*glAirplay2Executable = '\0';
+			}
 		}
 
 		// manually load openSSL symbols to accept multiple versions

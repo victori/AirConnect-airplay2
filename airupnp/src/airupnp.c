@@ -8,6 +8,7 @@
  */
 
 #include <stdio.h>
+#include <errno.h>
 #include <string.h>
 #include <locale.h>
 #ifdef _WIN32
@@ -897,8 +898,23 @@ static void *UpdateThread(void *args) {
 							LOG_INFO("[%p]: Sonos %s is now master", Device, Device->Config.Name);
 							pthread_mutex_lock(&Device->Mutex);
 							Device->Master = NULL;
-							Device->Rx = createReceiver(Device, &Updated);
+							receiver_t *stale = Device->Rx;
+							Device->Rx = NULL;
 							pthread_mutex_unlock(&Device->Mutex);
+							if (stale != NULL) receiver_destroy(stale);
+							// receiver creation can block in the AirPlay 2 child probe:
+							// build off the device mutex, then install
+							receiver_t *rx = createReceiver(Device, &Updated);
+							pthread_mutex_lock(&Device->Mutex);
+							if (Device->Running) {
+								Device->Rx = rx;
+								pthread_mutex_unlock(&Device->Mutex);
+							} else {
+								pthread_mutex_unlock(&Device->Mutex);
+								// device was flushed while the receiver was being built:
+								// do not install into a dead slot (orphaned child)
+								receiver_destroy(rx);
+							}
 						} else if (Master && (!Device->Master || Device->Master == Device)) {
 							pthread_mutex_lock(&Device->Mutex);
 							LOG_INFO("[%p]: Sonos %s is now slave", Device, Device->Config.Name);
@@ -1246,6 +1262,14 @@ static bool Start(bool cold) {
 			snprintf(glRuntimeRoot, sizeof(glRuntimeRoot), "%s/airconnect/airupnp",
 					 (xdg != NULL && *xdg) ? xdg : "/tmp");
 			makeDirs(glRuntimeRoot);
+			// the root holds per-device IPC sockets and FIFOs: a foreign
+			// pre-created dir is a local attack surface; chmod fails
+			// unless we own it
+			if (chmod(glRuntimeRoot, 0700) != 0) {
+				LOG_ERROR("Runtime root %s is not private (%s); AirPlay 2 receivers disabled",
+						  glRuntimeRoot, strerror(errno));
+				*glAirplay2Executable = '\0';
+			}
 		}
 
 		// manually load openSSL symbols to accept multiple versions

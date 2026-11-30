@@ -153,6 +153,7 @@ static int acap_parse_one(const uint8_t *buf, size_t len, acap_record_t *out,
     if (rd32(buf + 68) != 0) return -1;
     if (rec.kind == ACAP_PCM) {
         /* payload_bytes == frames * channels * 2 without overflow */
+        if (rec.frames == 0) return -1;  /* stream_source rejects these */
         if (rec.channels == 0 ||
             rec.frames > ACAP_MAX_PAYLOAD / ((uint32_t) rec.channels * 2u))
             return -1;
@@ -185,13 +186,15 @@ struct ap2 {
     int listenFd, connFd, metaFd, errFd;
     pid_t pid;
     volatile bool closing;
-    bool intentionalRestart;
+    uint32_t spawnSeq;        /* bumped per spawn; childMutex */
+    uint32_t intentionalSeq;  /* spawnSeq whose exit is operator-expected */
 
     pthread_t readerT, metaT;
     bool readerRunning, metaRunning;
     uint16_t servicePort;
 
     pthread_mutex_t smMutex;
+    pthread_mutex_t childMutex;  /* guards pid, spawnSeq, intentionalSeq */
     enum ap2_state sm;
     stream_source_t *source;
     uint64_t sourceGen;   /* stream_source generation (adapter-allocated) */
@@ -267,42 +270,52 @@ static bool open_source(struct ap2 *ap, uint64_t childGeneration) {
 }
 
 /*----------------------------------------------------------------------------*/
+/* all pid use is serialized on childMutex and snapshots the pid once:
+ * a re-read after waiting could observe -1 and become kill(-1)/
+ * waitpid(-1), signaling or reaping another receiver's child (N2) */
 static void reap_child(struct ap2 *ap) {
-    if (ap->pid > 0) {
+    pthread_mutex_lock(&ap->childMutex);
+    pid_t pid = ap->pid;
+    if (pid > 0) {
         int status;
         struct timespec start;
         clock_gettime(CLOCK_MONOTONIC, &start);
         /* the child must be gone before a new one is spawned: same
          * identity, port and IPC socket; never forget a live pid */
-        while (waitpid(ap->pid, &status, WNOHANG) == 0) {
+        while (waitpid(pid, &status, WNOHANG) == 0) {
             if (elapsed_ms(&start, TERM_GRACE_MS)) {
-                kill(ap->pid, SIGKILL);
-                waitpid(ap->pid, &status, 0);
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
                 break;
             }
             sleep_ms(10);
         }
         ap->pid = -1;
     }
+    pthread_mutex_unlock(&ap->childMutex);
 }
 
 static void kill_child(struct ap2 *ap) {
-    if (ap->pid > 0) {
+    pthread_mutex_lock(&ap->childMutex);
+    pid_t pid = ap->pid;
+    if (pid > 0) {
         struct timespec start;
         clock_gettime(CLOCK_MONOTONIC, &start);
-        kill(ap->pid, SIGTERM);
+        kill(pid, SIGTERM);
         int status;
         while (!elapsed_ms(&start, TERM_GRACE_MS)) {
-            if (waitpid(ap->pid, &status, WNOHANG) == ap->pid) {
+            if (waitpid(pid, &status, WNOHANG) == pid) {
                 ap->pid = -1;
+                pthread_mutex_unlock(&ap->childMutex);
                 return;
             }
             sleep_ms(50);
         }
-        kill(ap->pid, SIGKILL);
-        waitpid(ap->pid, &status, 0);
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
         ap->pid = -1;
     }
+    pthread_mutex_unlock(&ap->childMutex);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -311,7 +324,11 @@ static bool spawn_child(struct ap2 *ap) {
     posix_spawnattr_t attr;
 
     if (ap->errFd >= 0) close(ap->errFd);
-    ap->errFd = open(ap->errPath, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    /* truncate per start (N10), never follow a planted symlink, and
+     * CLOEXEC so the child does not inherit the bridge's descriptors */
+    ap->errFd = open(ap->errPath,
+                     O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                     0600);
 
     if (posix_spawn_file_actions_init(&actions) != 0) return false;
     if (ap->errFd >= 0) {
@@ -352,14 +369,35 @@ static bool spawn_child(struct ap2 *ap) {
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) return false;
+    pthread_mutex_lock(&ap->childMutex);
     ap->pid = pid;
+    ap->spawnSeq++;
+    pthread_mutex_unlock(&ap->childMutex);
     return true;
 }
 
 /*----------------------------------------------------------------------------*/
+/* the name arrives from LAN-visible strings (mDNS fn / friendlyName);
+ * a libconfig string ends at an unescaped quote (N5) */
+static void conf_escape(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (const char *p = in; *p != '\0' && o + 2 < cap; p++) {
+        unsigned char c = (unsigned char) *p;
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char) c; }
+        else if (c < 32 || c == 127) out[o++] = ' ';
+        else out[o++] = (char) c;
+    }
+    out[o] = '\0';
+}
+
 static bool write_config(struct ap2 *ap, const char *name,
                          uint16_t servicePort) {
-    FILE *f = fopen(ap->cfgPath, "w");
+    char safeName[1024];
+    conf_escape(name, safeName, sizeof(safeName));
+    /* never follow a symlink planted at the predictable config path (N6) */
+    int cfgFd = open(ap->cfgPath, O_WRONLY | O_CREAT | O_TRUNC |
+                     O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *f = cfgFd >= 0 ? fdopen(cfgFd, "w") : NULL;
     if (f == NULL) {
         LOG_ERROR("[%p]: cannot write receiver config %s: %s", ap,
                   ap->cfgPath, strerror(errno));
@@ -383,11 +421,12 @@ static bool write_config(struct ap2 *ap, const char *name,
         "  output_channels = %d;\n"
         "};\n"
         "metadata = {\n"
-        "  enabled = \"yes\";\n"
+        "  enabled = \"%s\";\n"
         "  pipe_name = \"%s\";\n"
         "};\n",
-        name, servicePort, ap->idHex, ap->idHex,
-        ap->sockPath, AP2_RATE, AP2_CHANNELS, ap->metaPath);
+        safeName, servicePort, ap->idHex, ap->idHex,
+        ap->sockPath, AP2_RATE, AP2_CHANNELS, ap->metaPath,
+        receiver_metadata_enabled(ap->rx) ? "yes" : "no");
     if (fclose(f) != 0) {
         LOG_ERROR("[%p]: error writing receiver config %s", ap, ap->cfgPath);
         return false;
@@ -437,8 +476,10 @@ static void handle_record(struct ap2 *ap, const acap_record_t *rec) {
         }
         ap->childId = rec->childId;
         if (!open_source(ap, rec->generation)) {
+            ap->sm = SM_IDLE;
             pthread_mutex_unlock(&ap->smMutex);
             emit_simple(ap, RX_ERROR);
+            emit_simple(ap, RX_STOP);   /* terminal pairing (receiver.h) */
             return;
         }
         ap->sm = SM_PREPARING;
@@ -496,7 +537,13 @@ static void handle_record(struct ap2 *ap, const acap_record_t *rec) {
                 ap->sm = SM_PREPARING;
                 pthread_mutex_unlock(&ap->smMutex);
                 emit_url(ap, RX_FLUSH, NULL, 0);
-                if (!ok) emit_simple(ap, RX_ERROR);
+                if (!ok) {
+                    pthread_mutex_lock(&ap->smMutex);
+                    ap->sm = SM_IDLE;
+                    pthread_mutex_unlock(&ap->smMutex);
+                    emit_simple(ap, RX_ERROR);
+                    emit_simple(ap, RX_STOP);  /* terminal pairing */
+                }
                 return;
             }
         }
@@ -562,7 +609,27 @@ static bool restart_allowed(struct ap2 *ap) {
 static const int restartDelays[] = RESTART_DELAYS_S;
 
 static void schedule_restart(struct ap2 *ap) {
-    if (!restart_allowed(ap)) return; /* leave failed until explicit action */
+    /* tie the expectation to the exact child instance: a flag consumed
+     * by an unrelated death would miscount the budget either way */
+    pthread_mutex_lock(&ap->childMutex);
+    bool intentional = ap->intentionalSeq != 0 &&
+                       ap->intentionalSeq == ap->spawnSeq;
+    ap->intentionalSeq = 0;
+    pthread_mutex_unlock(&ap->childMutex);
+
+    if (intentional) {
+        /* operator-initiated restart (rename): must not consume the
+         * crash-restart budget (N3) */
+        reap_child(ap);
+        if (!ap->closing) (void) spawn_child(ap);
+        return;
+    }
+    if (!restart_allowed(ap)) {
+        LOG_ERROR("[%p]: AirPlay 2 child crashed %d times within %d s;"
+                  " leaving receiver failed until it is restarted", ap,
+                  ap->restarts, RESTART_WINDOW_S);
+        return;
+    }
     int delay = restartDelays[ap->restartIndex < RESTART_MAX
                               ? ap->restartIndex : RESTART_MAX - 1];
     ap->restarts++;
@@ -574,10 +641,7 @@ static void schedule_restart(struct ap2 *ap) {
     if (ap->closing) return;
 
     reap_child(ap);
-    ap->intentionalRestart = true;
-    if (spawn_child(ap)) {
-        ap->intentionalRestart = false;
-    }
+    (void) spawn_child(ap);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -617,6 +681,7 @@ static void *reader_thread(void *arg) {
         if (ready <= 0) continue;
 
         int fd = accept(ap->listenFd, NULL, NULL);
+        if (fd >= 0) (void) fcntl(fd, F_SETFD, FD_CLOEXEC);
         if (fd < 0) continue;
         if (ap->connFd >= 0) close(ap->connFd); /* one consumer */
         ap->connFd = fd;
@@ -837,7 +902,11 @@ static void *meta_thread(void *arg) {
              * exit). On some platforms the read side sees EOF until it is
              * reopened, so re-acquire the FIFO non-blocking; stale bytes
              * in metaBuf persist across the reopen */
-            int next = open(ap->metaPath, O_RDONLY | O_NONBLOCK);
+            /* no writer: the non-blocking reopen succeeds instantly and
+             * read returns 0 again; pace the retry or this spins a core */
+            sleep_ms(50);
+            int next = open(ap->metaPath,
+                            O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (next >= 0) {
                 close(ap->metaFd);
                 ap->metaFd = next;
@@ -875,6 +944,7 @@ static bool ap2_create(receiver_t *receiver, const receiver_config_t *config) {
     ap->pid = -1;
     ap->sm = SM_IDLE;
     pthread_mutex_init(&ap->smMutex, NULL);
+    pthread_mutex_init(&ap->childMutex, NULL);
 
     const char *exe = receiver_executable(receiver);
     if (exe == NULL || exe[0] != '/') {
@@ -898,8 +968,25 @@ static bool ap2_create(receiver_t *receiver, const receiver_config_t *config) {
         free(ap);
         return false;
     }
+    struct stat rstat;
+    if (stat(root, &rstat) != 0 || !S_ISDIR(rstat.st_mode) ||
+        (rstat.st_mode & 0022) != 0) {
+        LOG_ERROR("[%p]: runtime root %s is missing or group/world "
+                  "writable; refusing to use it", ap, root);
+        free(ap);
+        return false;
+    }
     snprintf(ap->dir, sizeof(ap->dir), "%s/%s", root, ap->idHex);
     if (mkdir(ap->dir, 0700) != 0 && errno != EEXIST) {
+        free(ap);
+        return false;
+    }
+    /* a pre-created dir at this predictable path must be ours (N6) */
+    struct stat st;
+    if (stat(ap->dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != getuid() || (st.st_mode & 0077) != 0) {
+        LOG_ERROR("[%p]: runtime directory %s is not private (uid/mode);"
+                  " refusing to use it", ap, ap->dir);
         free(ap);
         return false;
     }
@@ -908,11 +995,22 @@ static bool ap2_create(receiver_t *receiver, const receiver_config_t *config) {
     snprintf(ap->sockPath, sizeof(ap->sockPath), "%s/ipc.sock", ap->dir);
     snprintf(ap->metaPath, sizeof(ap->metaPath), "%s/metadata", ap->dir);
     snprintf(ap->errPath, sizeof(ap->errPath), "%s/stderr.log", ap->dir);
-
-    ap->metaBuf = malloc(META_BUF_CAP);
-    if (ap->metaBuf == NULL) {
+    /* the child connects to sun_path, shorter than PATH_MAX: a longer
+     * socket path would silently bind a truncated name (N8) */
+    if (strlen(ap->sockPath) >=
+        sizeof(((struct sockaddr_un *) NULL)->sun_path)) {
+        LOG_ERROR("[%p]: runtime path too long for a unix socket: %s",
+                  ap, ap->sockPath);
         free(ap);
         return false;
+    }
+
+    if (receiver_metadata_enabled(receiver)) {
+        ap->metaBuf = malloc(META_BUF_CAP);
+        if (ap->metaBuf == NULL) {
+            free(ap);
+            return false;
+        }
     }
     receiver_set_backend_state(receiver, ap);
     return true;
@@ -928,6 +1026,7 @@ static bool version_check(struct ap2 *ap) {
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
     posix_spawn_file_actions_addclose(&actions, fds[0]);
+    posix_spawn_file_actions_addclose(&actions, fds[1]);
     posix_spawnattr_init(&attr);
 
     char *argv[] = { ap->exe, (char *) "-V", NULL };
@@ -1000,6 +1099,7 @@ static bool ap2_start(receiver_t *receiver) {
 
     unlink(ap->sockPath);
     ap->listenFd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (ap->listenFd >= 0) (void) fcntl(ap->listenFd, F_SETFD, FD_CLOEXEC);
     if (ap->listenFd < 0) return false;
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
@@ -1019,7 +1119,9 @@ static bool ap2_start(receiver_t *receiver) {
         ap->listenFd = -1;
         return false;
     }
-    ap->metaFd = open(ap->metaPath, O_RDWR | O_NONBLOCK);
+    /* read-only: the bridge must not be its own FIFO writer, or read()
+     * can never see the writer-gone EOF the reopen path handles (I3) */
+    ap->metaFd = open(ap->metaPath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (ap->metaFd < 0) {
         close(ap->listenFd);
         ap->listenFd = -1;
@@ -1036,6 +1138,8 @@ static bool ap2_start(receiver_t *receiver) {
     }
 
     ap->restartWindowStart = time(NULL);
+    ap->restarts = 0;
+    ap->restartIndex = 0;
     if (pthread_create(&ap->readerT, NULL, reader_thread, ap) != 0) {
         kill_child(ap);
         close(ap->metaFd);   ap->metaFd = -1;
@@ -1046,7 +1150,8 @@ static bool ap2_start(receiver_t *receiver) {
         return false;
     }
     ap->readerRunning = true;
-    if (pthread_create(&ap->metaT, NULL, meta_thread, ap) != 0) {
+    if (ap->metaBuf != NULL &&
+        pthread_create(&ap->metaT, NULL, meta_thread, ap) != 0) {
         ap->closing = true;
         kill_child(ap);
         pthread_join(ap->readerT, NULL);
@@ -1058,7 +1163,9 @@ static bool ap2_start(receiver_t *receiver) {
         unlink(ap->metaPath);
         return false;
     }
-    ap->metaRunning = true;
+    /* only when the thread actually exists: joining a zeroed
+     * pthread_t is UB (SIGSEGV on glibc) */
+    ap->metaRunning = (ap->metaBuf != NULL);
     return true;
 }
 
@@ -1100,10 +1207,11 @@ static void ap2_set_name(receiver_t *receiver, const char *name) {
     pthread_mutex_lock(&ap->smMutex);
     bool idle = ap->sm == SM_IDLE;
     pthread_mutex_unlock(&ap->smMutex);
-    if (idle && ap->pid > 0 && !ap->closing) {
-        ap->intentionalRestart = true;
-        kill_child(ap);
-    }
+    pthread_mutex_lock(&ap->childMutex);
+    bool live = ap->pid > 0;
+    if (live && !ap->closing) ap->intentionalSeq = ap->spawnSeq;
+    pthread_mutex_unlock(&ap->childMutex);
+    if (idle && live && !ap->closing) kill_child(ap);
 }
 
 /*----------------------------------------------------------------------------*/

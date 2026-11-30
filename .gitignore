@@ -118,3 +118,4 @@ air*/bin
 bin/
 !AirConnect*.zip
 .opencode/
+config.mk

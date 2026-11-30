@@ -10,6 +10,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,9 +75,21 @@ static char instanceToken[16];
 static pthread_once_t instanceTokenOnce = PTHREAD_ONCE_INIT;
 
 static void make_instance_token(void) {
-    srandom((unsigned) time(NULL) ^ (unsigned) getpid());
-    snprintf(instanceToken, sizeof(instanceToken), "%x",
-             (unsigned) random());
+    unsigned v = 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t got = read(fd, &v, sizeof v);
+        close(fd);
+        if (got != (ssize_t) sizeof v) v = 0;
+    }
+    if (v == 0) {
+        /* urandom unavailable: fall back without disturbing the app's
+         * process-global PRNG state */
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        v = (unsigned) ts.tv_nsec ^ ((unsigned) getpid() << 16);
+    }
+    snprintf(instanceToken, sizeof(instanceToken), "%x", v);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -125,10 +138,12 @@ static bool enqueue(struct stream_source *src, const uint8_t *data,
         }
         size_t room = QUEUE_MAX_BYTES - src->count;
         size_t n = (bytes - off) < room ? (bytes - off) : room;
-        for (size_t i = 0; i < n; i++) {
-            src->queue[src->head] = data[off + i];
-            src->head = (src->head + 1) % QUEUE_MAX_BYTES;
-        }
+        /* the ring wraps at most once: copy it in up to two chunks */
+        size_t first = QUEUE_MAX_BYTES - src->head;
+        if (first > n) first = n;
+        memcpy(&src->queue[src->head], data + off, first);
+        if (n > first) memcpy(&src->queue[0], data + off + first, n - first);
+        src->head = (src->head + n) % QUEUE_MAX_BYTES;
         src->count += n;
         off += n;
         pthread_cond_broadcast(&src->notEmpty);
@@ -150,10 +165,11 @@ static size_t dequeue(struct stream_source *src, uint8_t *buf, size_t want) {
         return 0;
     }
     size_t n = src->count < want ? src->count : want;
-    for (size_t i = 0; i < n; i++) {
-        buf[i] = src->queue[src->tail];
-        src->tail = (src->tail + 1) % QUEUE_MAX_BYTES;
-    }
+    size_t first = QUEUE_MAX_BYTES - src->tail;
+    if (first > n) first = n;
+    memcpy(buf, &src->queue[src->tail], first);
+    if (n > first) memcpy(buf + first, &src->queue[0], n - first);
+    src->tail = (src->tail + n) % QUEUE_MAX_BYTES;
     src->count -= n;
 
     pthread_cond_broadcast(&src->notFull);
@@ -282,6 +298,13 @@ static void *accept_thread(void *arg) {
         int ready = select(src->listener + 1, &rfds, NULL, NULL, &tv);
         if (ready > 0) {
             int sock = accept(src->listener, NULL, NULL);
+    if (sock >= 0) (void) fcntl(sock, F_SETFD, FD_CLOEXEC);
+    /* host sysctl defaults can allow multi-MB send buffers; the bounded
+     * memory contract is queue + this cap, not whatever wmem_max says */
+    int sndbuf = 262144;
+    if (sock >= 0)
+        (void) setsockopt(sock, SOL_SOCKET, SO_SNDBUF,
+                          &sndbuf, sizeof(sndbuf));
             if (sock >= 0) handle_request(src, sock);
         }
     }
@@ -428,6 +451,8 @@ stream_source_t *stream_source_open(struct in_addr host, const char *codec,
     for (uint16_t i = 0; i < span; i++) {
         unsigned short candidate = (uint16_t) (port_base + i);
         src->listener = bind_socket(host, &candidate, SOCK_STREAM);
+        if (src->listener >= 0)
+            (void) fcntl(src->listener, F_SETFD, FD_CLOEXEC);
         if (src->listener >= 0) {
             port = candidate;
             break;

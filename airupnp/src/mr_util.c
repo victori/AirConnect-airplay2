@@ -154,8 +154,25 @@ void FlushMRDevices(void) {
 		if (p->Running) {
 			// critical to stop the device otherwise libupnp might wait forever
 			if (p->RxState == RX_PLAY) AVTStop(p);
-			receiver_destroy(p->Rx);
+			receiver_t *doomed = p->Rx;
 			p->Rx = NULL;
+			pthread_mutex_unlock(&p->Mutex);
+			// receiver_destroy can block in the AirPlay 2 IPC join; never
+			// destroy under the device mutex: reader threads call back into
+			// HandleReceiver which takes that same mutex
+			receiver_destroy(doomed);
+			pthread_mutex_lock(&p->Mutex);
+			// a promotion that passed its Running guard before we
+			// cleared it may have installed a receiver during the
+			// unlocked window: re-detach until the slot stays empty,
+			// then DelMRDevice clears Running under this same lock hold
+			while (p->Rx != NULL) {
+				receiver_t *late = p->Rx;
+				p->Rx = NULL;
+				pthread_mutex_unlock(&p->Mutex);
+				receiver_destroy(late);
+				pthread_mutex_lock(&p->Mutex);
+			}
 			// device's mutex returns unlocked
 			DelMRDevice(p);
 		} else pthread_mutex_unlock(&p->Mutex);

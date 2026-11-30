@@ -116,7 +116,7 @@ Startup diagnostics: a player configured with `receiver airplay2` but no resolva
 
 Known phase 1 limitations of `airplay2` mode: in-band ICY metadata injection (used by some UPnP players with `metadata 1`) is not implemented in the new stream endpoint - metadata is still delivered through the player's own control channel; receiver rename takes effect at the next session, not mid-stream; sender pause/resume is not supported - the pinned receiver emits no pause records, so a paused sender surfaces as silence until flush/stop. A player configured with `receiver airplay2` and `flush 0` (or `--noflush`) is refused at startup with a diagnostic, since the adapter relies on flush to keep stream generations aligned.
 
-Build control: the AirPlay 2 adapter is compiled with `make ENABLE_AIRPLAY2=1` (it needs Linux and the patched Shairport Sync receiver described in `tests/airplay2/`). The default `ENABLE_AIRPLAY2=0` build contains no receiver-process or IPC code; selecting `receiver airplay2` there logs that the build lacks AirPlay 2 and skips the device. Group synchronization is not offered for any destination yet: it is gated on per-model acoustic measurements (`tests/airplay2/group-timing.md`).
+Build control: the AirPlay 2 adapter is compiled by default (`ENABLE_AIRPLAY2=1`); build classic-only with `make ENABLE_AIRPLAY2=0` or `./configure --disable-airplay2`. The adapter itself builds everywhere, but the receiver child process (patched Shairport Sync + nqptp, see `tests/airplay2/`) runs only on Linux. An `ENABLE_AIRPLAY2=0` build contains no receiver-process or IPC code; selecting `receiver airplay2` there logs that the build lacks AirPlay 2 and skips the device. Group synchronization is not offered for any destination yet: it is gated on per-model acoustic measurements (`tests/airplay2/group-timing.md`).
 
 ## Start automatically in Linux
 
@@ -268,6 +268,15 @@ Many have asked for a way to do video/audio synchronisation so that UPnP (Sonos)
 
 ## Compiling from source
 It's a Makefile-oriented build, and there is a bash script (built.sh) and Windows one (build.cmd). The bash script is intended for cross-platform build and you might be able to call directly your native compiler, but have a look at the command line in the build.sh to make sure it can work. 
+
+For a native build on Linux, macOS, FreeBSD or Solaris, use the `configure` script - it detects the OS/architecture and compiler, writes `config.mk`, and the plain Makefiles pick it up automatically:
+```
+git submodule update --init --recursive
+./configure                     # add --disable-airplay2 for classic-only
+make                            # builds aircast and airupnp into bin/
+make test                       # builds and runs the test harness
+```
+`./configure --help` lists the options (`--host=OS-ARCH`, `--cc=...`). Anything can still be overridden per build with the classic variables, e.g. `make PLATFORM=arm64 HOST=macos ENABLE_AIRPLAY2=1 -C aircast`. `./configure` itself only configures; `make distclean` removes `config.mk`.
 
 Please see [here](https://github.com/philippe44/cross-compiling/blob/master/README.md#organizing-submodules--packages) to know how to rebuild my apps in general:
 
