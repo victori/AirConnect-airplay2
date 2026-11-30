@@ -360,8 +360,7 @@ static bool spawn_child(struct ap2 *ap) {
     envp[n++] = metaEnv;
     envp[n] = NULL;
 
-    char *argv[] = { ap->exe, (char *) "-c", ap->cfgPath,
-                     (char *) "--service-type=airplay2", NULL };
+    char *argv[] = { ap->exe, (char *) "-c", ap->cfgPath, NULL };
 
     pid_t pid;
     int rc = posix_spawn(&pid, ap->exe, &actions, &attr, argv, envp);
@@ -410,8 +409,7 @@ static bool write_config(struct ap2 *ap, const char *name,
         "  service_type = \"airplay2\";\n"
         "  output_backend = \"acap\";\n"
         "  port = %u;\n"
-        "  airplay2_device_id = 0x%sL;\n"
-        "  nqptp_shared_memory_interface_name = \"/airconnect-%s\";\n"
+        "  airplay_device_id = 0x%sL;\n"
         "  ignore_volume_control = \"yes\";\n"
         "};\n"
         "acap = {\n"
@@ -424,7 +422,7 @@ static bool write_config(struct ap2 *ap, const char *name,
         "  enabled = \"%s\";\n"
         "  pipe_name = \"%s\";\n"
         "};\n",
-        safeName, servicePort, ap->idHex, ap->idHex,
+        safeName, servicePort, ap->idHex,
         ap->sockPath, AP2_RATE, AP2_CHANNELS, ap->metaPath,
         receiver_metadata_enabled(ap->rx) ? "yes" : "no");
     if (fclose(f) != 0) {
